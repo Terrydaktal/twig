@@ -122,7 +122,7 @@ From `twig --help`:
   - file staged/unstaged status when listing path is in a Git repo
   - repo-root status markers when listed entries include Git repo roots
 - `-1, --dereference` use symlink target size/time fields for `-s`/`-S`/`-t`
-- `-S, --true-size` show allocated file size + recursive allocated dir size; auto-sorts by size ascending
+- `-S, --true-size` show allocated file size + recursive allocated dir size; auto-sorts by size ascending (largest last; use `-r` for largest first)
 - `-H, --no-dedupe-hardlinks` disable hardlink dedupe for `-S`
 - `-f, --git-fetch` fetch the current and immediately nested Git repositories
 - `--header` show list headers (moved to bottom with `-r`)

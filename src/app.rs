@@ -358,7 +358,7 @@ pub(crate) fn run_which(cli: Cli) -> io::Result<()> {
 }
 
 pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
-    let (mut ctx, _sort_explicit, implicit_ascending_sort, _pin_dot_entries, _piped_output) =
+    let (mut ctx, _sort_explicit, implicit_reverse_sort, _pin_dot_entries, _piped_output) =
         build_context_and_sort_state(&cli);
     let cache_raw_enabled = cli.cache_raw;
     let need_counts = cli.counts || matches!(ctx.sort_by, SortBy::DirCount | SortBy::FileCount);
@@ -377,9 +377,51 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
     let mut git_status_cache: HashMap<PathBuf, HashMap<String, (char, char)>> = HashMap::new();
     let mut git_repo_marker_cache: HashMap<PathBuf, (Option<char>, Option<char>)> = HashMap::new();
 
-    for path in &cli.paths {
+    let need_target_metadata = cli.dereference
+        || cli.dirs_only
+        || cli.git
+        || cli.cache_raw
+        || ctx.show_targets
+        || ctx.color_enabled
+        || ctx.sort_by == SortBy::Type;
+    // Gather each input's metadata once, then scan the union of requested
+    // recursive subtrees. Errors are still emitted in command-line order.
+    let inputs: Vec<_> = cli
+        .paths
+        .iter()
+        .map(|path| {
+            let metadata = fs::symlink_metadata(path);
+            let target_metadata = if metadata
+                .as_ref()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && need_target_metadata
+            {
+                fs::metadata(path).ok()
+            } else {
+                None
+            };
+            (path, metadata, target_metadata)
+        })
+        .collect();
+    let roots: Vec<_> = inputs
+        .iter()
+        .filter(|(_, metadata, target)| {
+            metadata.as_ref().is_ok_and(fs::Metadata::is_dir)
+                || (cli.dereference && target.as_ref().is_some_and(fs::Metadata::is_dir))
+        })
+        .map(|(path, _, _)| (*path).clone())
+        .collect();
+    let recursive_stats = collect_recursive_root_stats_checked(
+        &roots,
+        cli.dedupe_hardlinks,
+        cli.true_size,
+        need_counts,
+    );
+    let empty_stats = RecursiveStats::default();
+
+    for (path, metadata, target_metadata) in inputs {
         let actual_path = path.clone();
-        let metadata = match fs::symlink_metadata(&actual_path) {
+        let metadata = match metadata {
             Ok(m) => m,
             Err(err) => {
                 eprintln!("twig: {}: {err}", actual_path.display());
@@ -388,18 +430,6 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
             }
         };
         let is_actual_dir = metadata.is_dir();
-        let need_target_metadata = cli.dereference
-            || cli.dirs_only
-            || cli.git
-            || cli.cache_raw
-            || ctx.show_targets
-            || ctx.color_enabled
-            || ctx.sort_by == SortBy::Type;
-        let target_metadata = if metadata.file_type().is_symlink() && need_target_metadata {
-            fs::metadata(&actual_path).ok()
-        } else {
-            None
-        };
         let is_target_dir = target_metadata.as_ref().is_some_and(fs::Metadata::is_dir);
         let is_dirish = is_actual_dir || is_target_dir;
         if cli.git_fetch {
@@ -414,25 +444,10 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
-        let RecursiveStats {
-            sizes: recursive_sizes,
-            counts: recursive_counts,
-            root_size: root_true_size,
-            root_counts: root_recursive_counts,
-            scan_errors,
-            ..
-        } = if is_actual_dir || (cli.dereference && is_target_dir) {
-            collect_recursive_stats_checked(
-                &actual_path,
-                true,
-                cli.dedupe_hardlinks,
-                cli.true_size,
-                need_counts,
-            )
-        } else {
-            RecursiveStats::default()
-        };
-        recursive_scan_errors = recursive_scan_errors.saturating_add(scan_errors);
+        let stats = recursive_stats.get(&actual_path).unwrap_or(&empty_stats);
+        let root_true_size = stats.root_size;
+        let root_recursive_counts = stats.root_counts;
+        recursive_scan_errors = recursive_scan_errors.saturating_add(stats.scan_errors);
 
         let mut entry = create_entry_info(
             &display_name,
@@ -440,8 +455,8 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
             metadata,
             target_metadata,
             &ctx,
-            &recursive_sizes,
-            &recursive_counts,
+            &stats.sizes,
+            &stats.counts,
             Some(RecursiveEntryOverride {
                 size: root_true_size,
                 counts: root_recursive_counts,
@@ -531,7 +546,7 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
         &cli,
         &mut ctx,
         entries,
-        cli.reverse ^ implicit_ascending_sort,
+        cli.reverse ^ implicit_reverse_sort,
         false,
         cache_raw_enabled,
     );
@@ -545,7 +560,7 @@ pub(crate) fn render_multiple_paths(cli: Cli) -> io::Result<()> {
 }
 
 pub(crate) fn render_path(cli: Cli) -> io::Result<()> {
-    let (mut ctx, _sort_explicit, implicit_ascending_sort, pin_dot_entries, piped_output) =
+    let (mut ctx, _sort_explicit, implicit_reverse_sort, pin_dot_entries, piped_output) =
         build_context_and_sort_state(&cli);
     let show_hidden = cli.all || cli.almost_all;
     let cache_raw_enabled = cli.cache_raw;
@@ -578,8 +593,13 @@ pub(crate) fn render_path(cli: Cli) -> io::Result<()> {
         scan_errors: recursive_scan_errors,
         top_entries,
     } = if stats_target_is_dir {
-        collect_recursive_stats_checked(
+        collect_recursive_listing_stats_checked(
             input_path,
+            if cli.dereference {
+                input_target_metadata.as_ref().unwrap_or(&input_meta)
+            } else {
+                &input_meta
+            },
             true,
             cli.dedupe_hardlinks,
             cli.true_size,
@@ -821,7 +841,7 @@ pub(crate) fn render_path(cli: Cli) -> io::Result<()> {
         &cli,
         &mut ctx,
         entries,
-        cli.reverse ^ implicit_ascending_sort,
+        cli.reverse ^ implicit_reverse_sort,
         cli.all && input_is_dir && pin_dot_entries,
         cache_raw_enabled,
     )?;

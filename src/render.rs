@@ -1,4 +1,4 @@
-use crate::cli::{Cli, Context, DetailColumn, SortBy, dot_entry_rank, output_enabled};
+use crate::cli::{Cli, Context, DetailColumn, SortBy, output_enabled};
 use crate::fs_ops::*;
 use crate::git::*;
 use crate::model::EntryInfo;
@@ -6,6 +6,7 @@ use chrono::{Datelike, Local};
 use lscolors::Style;
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -208,23 +209,23 @@ fn collect_fast_entries(
     Ok(entries)
 }
 
-fn pin_dot_entries_top_fast(entries: &mut Vec<FastEntry>) {
-    if entries.is_empty() {
-        return;
-    }
+fn pin_dot_entries_top_fast(entries: &mut [FastEntry]) {
+    pin_dot_entries_in_place(entries, |entry| &entry.display_name);
+}
 
-    let mut pinned: Vec<(u8, FastEntry)> = Vec::new();
-    let mut rest: Vec<FastEntry> = Vec::with_capacity(entries.len());
-    for entry in entries.drain(..) {
-        if let Some(rank) = dot_entry_rank(&entry.display_name) {
-            pinned.push((rank, entry));
-        } else {
-            rest.push(entry);
+/// There are at most two distinct dot names. Rotating each into the pinned
+/// prefix preserves the order of every other row without a second entry vec.
+pub(crate) fn pin_dot_entries_in_place<T>(entries: &mut [T], name: impl Fn(&T) -> &str) {
+    let mut pinned = 0;
+    for wanted in [".", ".."] {
+        while let Some(offset) = entries[pinned..]
+            .iter()
+            .position(|entry| name(entry) == wanted)
+        {
+            entries[pinned..=pinned + offset].rotate_right(1);
+            pinned += 1;
         }
     }
-    pinned.sort_by_key(|(rank, _)| *rank);
-    entries.extend(pinned.into_iter().map(|(_, entry)| entry));
-    entries.extend(rest);
 }
 
 fn paint_name_fast(name: &str, path: &Path, ctx: &Context) -> String {
@@ -478,23 +479,8 @@ fn collect_long_fast_entries(
     Ok(entries)
 }
 
-fn pin_dot_entries_top_long_fast(entries: &mut Vec<LongFastEntry>) {
-    if entries.is_empty() {
-        return;
-    }
-
-    let mut pinned: Vec<(u8, LongFastEntry)> = Vec::new();
-    let mut rest: Vec<LongFastEntry> = Vec::with_capacity(entries.len());
-    for entry in entries.drain(..) {
-        if let Some(rank) = dot_entry_rank(&entry.display_name) {
-            pinned.push((rank, entry));
-        } else {
-            rest.push(entry);
-        }
-    }
-    pinned.sort_by_key(|(rank, _)| *rank);
-    entries.extend(pinned.into_iter().map(|(_, entry)| entry));
-    entries.extend(rest);
+fn pin_dot_entries_top_long_fast(entries: &mut [LongFastEntry]) {
+    pin_dot_entries_in_place(entries, |entry| &entry.display_name);
 }
 
 pub(crate) fn try_render_large_dir_long_fast_path(
@@ -714,7 +700,661 @@ pub(crate) fn try_render_large_dir_long_fast_path(
     Ok(Some(out))
 }
 
+fn append_spaces(output: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        output.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    output.push_str(&SPACES[..count]);
+}
+
+fn append_padded_text(output: &mut String, text: &str, width: usize, right: bool) {
+    // Rust's string formatting pads by characters, even though the existing
+    // column-width calculation intentionally measures each field in bytes.
+    let characters = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    let padding = width.saturating_sub(characters);
+    if right {
+        append_spaces(output, padding);
+    }
+    output.push_str(text);
+    if !right {
+        append_spaces(output, padding);
+    }
+}
+
+fn append_painted_text(output: &mut String, style: nu_ansi_term::Style, text: &str, enabled: bool) {
+    if enabled {
+        let _ = write!(output, "{}", style.paint(text));
+    } else {
+        output.push_str(text);
+    }
+}
+
+fn append_painted_char(
+    output: &mut String,
+    style: nu_ansi_term::Style,
+    value: char,
+    enabled: bool,
+) {
+    let mut encoded = [0; 4];
+    append_painted_text(output, style, value.encode_utf8(&mut encoded), enabled);
+}
+
+fn append_styled_field(
+    output: &mut String,
+    text: &str,
+    width: usize,
+    right: bool,
+    style: nu_ansi_term::Style,
+    enabled: bool,
+) {
+    if enabled {
+        let _ = write!(output, "{}", style.prefix());
+    }
+    append_padded_text(output, text, width, right);
+    if enabled {
+        let _ = write!(output, "{}", style.suffix());
+    }
+}
+
+const PERMISSION_BITS: [(u32, u32, char); 9] = [
+    (0o400, 0, 'r'),
+    (0o200, 0, 'w'),
+    (0o100, 0o4000, 'x'),
+    (0o040, 0, 'r'),
+    (0o020, 0, 'w'),
+    (0o010, 0o2000, 'x'),
+    (0o004, 0, 'r'),
+    (0o002, 0, 'w'),
+    (0o001, 0o1000, 'x'),
+];
+
+struct PermissionStyleFragments {
+    normal: [String; 9],
+    special: [[String; 2]; 3],
+    dash: String,
+}
+
+impl PermissionStyleFragments {
+    fn new() -> Self {
+        let styles = [
+            nu_ansi_term::Color::LightYellow.bold(),
+            nu_ansi_term::Color::LightRed.bold(),
+            nu_ansi_term::Color::LightGreen.bold(),
+            nu_ansi_term::Color::Rgb(180, 180, 120).normal(),
+            nu_ansi_term::Color::Rgb(190, 120, 120).normal(),
+            nu_ansi_term::Color::Rgb(120, 180, 120).normal(),
+            nu_ansi_term::Color::Rgb(180, 180, 120).normal(),
+            nu_ansi_term::Color::Rgb(190, 120, 120).normal(),
+            nu_ansi_term::Color::Rgb(120, 180, 120).normal(),
+        ];
+        let normal = std::array::from_fn(|index| {
+            let mut encoded = [0; 4];
+            let symbol: &str = PERMISSION_BITS[index].2.encode_utf8(&mut encoded);
+            styles[index].paint(symbol).to_string()
+        });
+        let special = std::array::from_fn(|index| {
+            let style = styles[index * 3 + 2];
+            if index == 2 {
+                [style.paint("T").to_string(), style.paint("t").to_string()]
+            } else {
+                [style.paint("S").to_string(), style.paint("s").to_string()]
+            }
+        });
+        Self {
+            normal,
+            special,
+            dash: nu_ansi_term::Color::Fixed(236).paint("-").to_string(),
+        }
+    }
+}
+
+fn append_permissions(output: &mut String, mode: u32, styles: Option<&PermissionStyleFragments>) {
+    for (index, &(mask, special_mask, normal)) in PERMISSION_BITS.iter().enumerate() {
+        let set = mode & mask != 0;
+        let special = special_mask != 0 && mode & special_mask != 0;
+        if let Some(styles) = styles {
+            output.push_str(if special {
+                &styles.special[index / 3][usize::from(set)]
+            } else if set {
+                &styles.normal[index]
+            } else {
+                &styles.dash
+            });
+        } else {
+            output.push(if special {
+                match (special_mask, set) {
+                    (0o1000, false) => 'T',
+                    (0o1000, true) => 't',
+                    (_, false) => 'S',
+                    (_, true) => 's',
+                }
+            } else if set {
+                normal
+            } else {
+                '-'
+            });
+        }
+    }
+}
+
+fn append_escaped_terminal_text(output: &mut String, text: &str) {
+    if text.is_ascii() && !text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        output.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        match ch {
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{7f}' => output.push_str("\\x7f"),
+            ch if ch.is_control() => {
+                let _ = write!(output, "\\u{{{:x}}}", ch as u32);
+            }
+            _ => output.push(ch),
+        }
+    }
+}
+
+fn append_display_name(output: &mut String, name: &str, metadata: &fs::Metadata, ctx: &Context) {
+    append_escaped_terminal_text(output, name);
+    if ctx.classify {
+        if let Some(suffix) = get_classify_suffix(metadata) {
+            output.push(suffix);
+        }
+    }
+}
+
+fn append_lscolors_text(
+    output: &mut String,
+    text: &str,
+    path: &Path,
+    metadata: &fs::Metadata,
+    ctx: &Context,
+) {
+    if !ctx.color_enabled {
+        output.push_str(text);
+        return;
+    }
+    let file_type = metadata.file_type();
+    if let Some(code) = fsx::colors::color_code_for_path(
+        &path.to_string_lossy(),
+        file_type.is_dir(),
+        file_type.is_symlink(),
+        false,
+        metadata.permissions().mode() & 0o111 != 0,
+        &ctx.fsx_colors,
+    ) {
+        output.push_str("\x1b[");
+        output.push_str(code);
+        output.push('m');
+        output.push_str(text);
+        output.push_str("\x1b[0m");
+    } else if let Some(style) = ctx
+        .lscolors
+        .style_for_path_with_metadata(path, Some(metadata))
+    {
+        append_painted_text(output, Style::to_nu_ansi_term_style(style), text, true);
+    } else {
+        output.push_str(text);
+    }
+}
+
+#[derive(Default)]
+struct NameRenderBuffers {
+    display: String,
+    escaped_path: String,
+    basename: String,
+    styled_prefix: String,
+    styled_leaf: String,
+}
+
+fn append_path_prefix(output: &mut String, prefix: &str, color: bool) {
+    if !prefix.is_empty() {
+        if color {
+            output.push_str("\x1b[38;2;255;255;255m");
+        }
+        output.push_str(prefix);
+        if color {
+            output.push_str("\x1b[0m");
+        }
+    }
+}
+
+fn append_split_labels(
+    output: &mut String,
+    path: &Path,
+    prefix: &str,
+    leaf: &str,
+    ctx: &Context,
+    select_leaf: bool,
+    styled_prefix: &mut String,
+    styled_leaf: &mut String,
+    paint_leaf: impl Fn(&mut String, &str),
+) {
+    if ctx.hyperlink {
+        styled_prefix.clear();
+        styled_leaf.clear();
+        append_path_prefix(styled_prefix, prefix, ctx.color_enabled);
+        paint_leaf(styled_leaf, leaf);
+        ctx.hyperlink_cache
+            .borrow_mut()
+            .append_split_path_link_with_leaf_selection(
+                output,
+                path,
+                styled_prefix,
+                styled_leaf,
+                select_leaf,
+            );
+    } else {
+        append_path_prefix(output, prefix, ctx.color_enabled);
+        paint_leaf(output, leaf);
+    }
+}
+
+fn append_styled_name(
+    output: &mut String,
+    display_name: &str,
+    actual_path: &Path,
+    metadata: &fs::Metadata,
+    ctx: &Context,
+    buffers: &mut NameRenderBuffers,
+) {
+    buffers.display.clear();
+    append_display_name(&mut buffers.display, display_name, metadata, ctx);
+    if ctx.absolute {
+        let abs = normalize_path_lexical(&to_full_path_with_cwd(actual_path, &ctx.cwd));
+        buffers.escaped_path.clear();
+        append_escaped_terminal_text(&mut buffers.escaped_path, &abs.to_string_lossy());
+        let suffix = buffers
+            .display
+            .strip_prefix(buffers.escaped_path.as_str())
+            .unwrap_or("");
+        let (prefix, core) = match buffers.escaped_path.rfind('/') {
+            Some(index) if index + 1 < buffers.escaped_path.len() => (
+                &buffers.escaped_path[..index + 1],
+                &buffers.escaped_path[index + 1..],
+            ),
+            _ => ("", buffers.escaped_path.as_str()),
+        };
+        buffers.basename.clear();
+        buffers.basename.push_str(core);
+        buffers.basename.push_str(suffix);
+        append_split_labels(
+            output,
+            &abs,
+            prefix,
+            &buffers.basename,
+            ctx,
+            display_name == "..",
+            &mut buffers.styled_prefix,
+            &mut buffers.styled_leaf,
+            |output, text| append_lscolors_text(output, text, actual_path, metadata, ctx),
+        );
+    } else if ctx.hyperlink {
+        buffers.styled_leaf.clear();
+        append_lscolors_text(
+            &mut buffers.styled_leaf,
+            &buffers.display,
+            actual_path,
+            metadata,
+            ctx,
+        );
+        let abs = normalize_path_lexical(&to_full_path_with_cwd(actual_path, &ctx.cwd));
+        let mut cache = ctx.hyperlink_cache.borrow_mut();
+        if display_name == ".." {
+            cache.append_select_link(output, &abs, &buffers.styled_leaf);
+        } else {
+            cache.append_direct_link(output, &abs, &buffers.styled_leaf);
+        }
+    } else {
+        append_lscolors_text(output, &buffers.display, actual_path, metadata, ctx);
+    }
+}
+
+fn append_symlink_target(
+    output: &mut String,
+    link_path: &Path,
+    target: &Path,
+    target_metadata: Option<&fs::Metadata>,
+    ctx: &Context,
+    buffers: &mut NameRenderBuffers,
+) {
+    buffers.display.clear();
+    append_escaped_terminal_text(&mut buffers.display, &target.to_string_lossy());
+    let resolved = if target.is_absolute() {
+        Some(target.to_path_buf())
+    } else {
+        link_path.parent().map(|parent| parent.join(target))
+    };
+    let Some(path) = resolved.as_deref() else {
+        output.push_str(&buffers.display);
+        return;
+    };
+    if ctx.classify {
+        if let Some(suffix) = target_metadata.and_then(get_classify_suffix) {
+            if !buffers.display.ends_with(suffix) {
+                buffers.display.push(suffix);
+            }
+        }
+    }
+    let (split, suffix) = if buffers.display.len() > 1
+        && ctx.classify
+        && buffers.display.ends_with(['/', '*', '@', '|', '='])
+    {
+        buffers.display.split_at(buffers.display.len() - 1)
+    } else {
+        (buffers.display.as_str(), "")
+    };
+    let (prefix, core) = match split.rfind('/') {
+        Some(index) if index + 1 < split.len() => (&split[..index + 1], &split[index + 1..]),
+        _ => ("", split),
+    };
+    buffers.basename.clear();
+    buffers.basename.push_str(core);
+    buffers.basename.push_str(suffix);
+    let style = ctx
+        .lscolors
+        .style_for_path_with_metadata(path, target_metadata)
+        .or_else(|| ctx.lscolors.style_for_path(path))
+        .map(Style::to_nu_ansi_term_style)
+        .unwrap_or_default();
+    append_split_labels(
+        output,
+        path,
+        prefix,
+        &buffers.basename,
+        ctx,
+        false,
+        &mut buffers.styled_prefix,
+        &mut buffers.styled_leaf,
+        |output, text| append_painted_text(output, style, text, ctx.color_enabled),
+    );
+}
+
+fn append_detailed_entry_name(
+    output: &mut String,
+    entry: &EntryInfo,
+    ctx: &Context,
+    buffers: &mut NameRenderBuffers,
+) {
+    if entry.is_symlink && entry.broken_symlink {
+        if ctx.color_enabled {
+            output.push_str("\x1b[48;2;255;0;0m\x1b[38;2;255;255;255m");
+        }
+        append_display_name(output, &entry.render_name, &entry.metadata, ctx);
+        if ctx.show_targets {
+            if let Some(target) = entry.symlink_target.as_ref() {
+                output.push_str(" -> ");
+                append_escaped_terminal_text(output, &target.to_string_lossy());
+            }
+        }
+        if ctx.color_enabled {
+            output.push_str("\x1b[0m");
+        }
+    } else {
+        append_styled_name(
+            output,
+            &entry.render_name,
+            &entry.actual_path,
+            &entry.metadata,
+            ctx,
+            buffers,
+        );
+        if ctx.show_targets {
+            if let Some(target) = entry.symlink_target.as_ref() {
+                output.push_str(" -> ");
+                append_symlink_target(
+                    output,
+                    &entry.actual_path,
+                    target,
+                    entry.target_metadata.as_ref(),
+                    ctx,
+                    buffers,
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn print_detailed_list(
+    entries: &[EntryInfo],
+    ctx: &Context,
+    columns: &[DetailColumn],
+) -> String {
+    let (
+        mut max_size_logical,
+        mut max_size_true,
+        mut max_dir_count,
+        mut max_file_count,
+        mut max_user,
+        mut max_group,
+        mut max_time,
+    ) = (0, 0, 0, 0, 0, 0, 0);
+    for e in entries {
+        max_size_logical = max_size_logical.max(e.logical_size_str.len());
+        max_size_true = max_size_true.max(e.true_size_str.len());
+        max_dir_count = max_dir_count.max(e.dir_count_str.len());
+        max_file_count = max_file_count.max(e.file_count_str.len());
+        max_user = max_user.max(e.user_str.len());
+        max_group = max_group.max(e.group_str.len());
+        max_time = max_time.max(e.time_str.len());
+    }
+    let mut git_col_width = 0usize;
+    if ctx.show_git {
+        git_col_width += 2;
+    }
+    if ctx.show_git_repos {
+        if git_col_width > 0 {
+            git_col_width += 1;
+        }
+        git_col_width += 1;
+    }
+    if ctx.show_git_remote {
+        if git_col_width > 0 {
+            git_col_width += 1;
+        }
+        git_col_width += 1;
+    }
+    if ctx.header {
+        max_size_logical = max_size_logical.max("SIZE".len());
+        max_size_true = max_size_true.max("TSIZE".len());
+        max_dir_count = max_dir_count.max("DIRS".len());
+        max_file_count = max_file_count.max("FILES".len());
+        max_user = max_user.max("OWNER".len());
+        max_group = max_group.max("GROUP".len());
+        max_time = max_time.max("MODIFIED".len());
+    }
+
+    let mut out = String::with_capacity(entries.len().saturating_mul(96) + 64);
+    let append_header = |out: &mut String| {
+        if ctx.color_enabled {
+            let _ = write!(out, "{}", nu_ansi_term::Style::default().bold().prefix());
+        }
+        let header_start = out.len();
+        for column in columns {
+            if out.len() > header_start {
+                out.push(' ');
+            }
+            let (text, width, right) = match column {
+                DetailColumn::Perms => ("PERMS", 10, false),
+                DetailColumn::SizeLogical => ("SIZE", max_size_logical, true),
+                DetailColumn::SizeTrue => ("TSIZE", max_size_true, true),
+                DetailColumn::DirCount => ("DIRS", max_dir_count, true),
+                DetailColumn::FileCount => ("FILES", max_file_count, true),
+                DetailColumn::Owner => ("OWNER", max_user, false),
+                DetailColumn::Time => ("MODIFIED", max_time, false),
+                DetailColumn::Group => ("GROUP", max_group, false),
+                DetailColumn::Git => ("GIT", git_col_width.max(3), false),
+            };
+            append_padded_text(out, text, width, right);
+        }
+        if out.len() > header_start && !ctx.omit_name {
+            out.push(' ');
+        }
+        if !ctx.omit_name {
+            out.push_str("NAME");
+        }
+        if ctx.color_enabled {
+            let _ = write!(out, "{}", nu_ansi_term::Style::default().bold().suffix());
+        }
+        out.push('\n');
+    };
+    if ctx.header && !ctx.reverse {
+        append_header(&mut out);
+    }
+
+    let permission_styles =
+        (ctx.color_enabled && !entries.is_empty() && columns.contains(&DetailColumn::Perms))
+            .then(PermissionStyleFragments::new);
+    let mut name_buffers = NameRenderBuffers::default();
+    for e in entries {
+        let row_start = out.len();
+        for column in columns {
+            if out.len() > row_start {
+                out.push(' ');
+            }
+            match column {
+                DetailColumn::Perms => {
+                    let type_char = get_file_type_char(&e.metadata);
+                    match type_char {
+                        'd' => {
+                            append_lscolors_text(&mut out, "d", &e.actual_path, &e.metadata, ctx)
+                        }
+                        'l' => append_painted_text(
+                            &mut out,
+                            nu_ansi_term::Color::LightCyan.bold(),
+                            "l",
+                            ctx.color_enabled,
+                        ),
+                        other => append_painted_char(
+                            &mut out,
+                            nu_ansi_term::Color::White.bold(),
+                            other,
+                            ctx.color_enabled,
+                        ),
+                    }
+                    append_permissions(
+                        &mut out,
+                        e.metadata.permissions().mode(),
+                        permission_styles.as_ref(),
+                    );
+                }
+                DetailColumn::SizeLogical => append_styled_field(
+                    &mut out,
+                    &e.logical_size_str,
+                    max_size_logical,
+                    true,
+                    nu_ansi_term::Color::LightCyan.bold(),
+                    ctx.color_enabled,
+                ),
+                DetailColumn::SizeTrue => append_styled_field(
+                    &mut out,
+                    &e.true_size_str,
+                    max_size_true,
+                    true,
+                    nu_ansi_term::Color::LightCyan.bold(),
+                    ctx.color_enabled,
+                ),
+                DetailColumn::DirCount => append_styled_field(
+                    &mut out,
+                    &e.dir_count_str,
+                    max_dir_count,
+                    true,
+                    nu_ansi_term::Color::Yellow.bold(),
+                    ctx.color_enabled,
+                ),
+                DetailColumn::FileCount => append_styled_field(
+                    &mut out,
+                    &e.file_count_str,
+                    max_file_count,
+                    true,
+                    nu_ansi_term::Color::Yellow.bold(),
+                    ctx.color_enabled,
+                ),
+                DetailColumn::Owner => append_padded_text(&mut out, &e.user_str, max_user, false),
+                DetailColumn::Time => append_styled_field(
+                    &mut out,
+                    &e.time_str,
+                    max_time,
+                    false,
+                    nu_ansi_term::Style::default().dimmed(),
+                    ctx.color_enabled,
+                ),
+                DetailColumn::Group => append_padded_text(&mut out, &e.group_str, max_group, false),
+                DetailColumn::Git => {
+                    let mut git_width = 0;
+                    if ctx.show_git {
+                        let (staged, unstaged) = e.git_status.unwrap_or(('-', '-'));
+                        append_painted_char(
+                            &mut out,
+                            git_symbol_style(staged),
+                            staged,
+                            ctx.color_enabled,
+                        );
+                        append_painted_char(
+                            &mut out,
+                            git_symbol_style(unstaged),
+                            unstaged,
+                            ctx.color_enabled,
+                        );
+                        git_width += 2;
+                    }
+                    if ctx.show_git_remote {
+                        if ctx.show_git {
+                            out.push(' ');
+                            git_width += 1;
+                        }
+                        let status = e.repo_remote_status.unwrap_or(' ');
+                        append_painted_char(
+                            &mut out,
+                            git_remote_status_style(status),
+                            status,
+                            ctx.color_enabled,
+                        );
+                        git_width += 1;
+                    }
+                    if ctx.show_git_repos {
+                        if ctx.show_git || ctx.show_git_remote {
+                            out.push(' ');
+                            git_width += 1;
+                        }
+                        let status = e.repo_status.unwrap_or(' ');
+                        append_painted_char(
+                            &mut out,
+                            git_repo_status_style(status),
+                            status,
+                            ctx.color_enabled,
+                        );
+                        git_width += 1;
+                    }
+                    append_spaces(&mut out, git_col_width.max(3).saturating_sub(git_width));
+                }
+            }
+        }
+        if !ctx.omit_name {
+            if out.len() > row_start {
+                out.push(' ');
+            }
+            append_detailed_entry_name(&mut out, e, ctx, &mut name_buffers);
+        }
+        out.push('\n');
+    }
+    if ctx.header && ctx.reverse {
+        append_header(&mut out);
+    }
+    out
+}
+
+// Pre-append renderer retained only as the byte-parity oracle for this optimization.
+#[cfg(test)]
+fn legacy_print_detailed_list(
     entries: &[EntryInfo],
     ctx: &Context,
     columns: &[DetailColumn],
@@ -1383,6 +2023,342 @@ pub(crate) fn format_size(size: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detail_context(cwd: &Path) -> Context {
+        let colors = "di=1;34:ln=1;36:ex=1;32:*.gz=31:*.tar.gz=35";
+        Context {
+            lscolors: lscolors::LsColors::from_string(colors),
+            fsx_colors: fsx::colors::parse_ls_colors_value(colors),
+            color_enabled: false,
+            omit_name: false,
+            classify: true,
+            show_perms: true,
+            show_size_logical: true,
+            show_size_true: true,
+            replace_size_with_true: true,
+            show_counts: true,
+            show_owner: true,
+            show_group: true,
+            show_time: true,
+            hyperlink: false,
+            show_targets: true,
+            absolute: false,
+            dereference: false,
+            show_git: true,
+            show_git_repos: true,
+            show_git_remote: true,
+            dedupe_hardlinks: false,
+            reverse: false,
+            header: false,
+            column_preference: Vec::new(),
+            sort_by: SortBy::Size,
+            sort_counts_total: false,
+            sort_reverse: false,
+            cwd: cwd.to_path_buf(),
+            hyperlink_cache: std::cell::RefCell::new(fsx::terminal::HyperlinkCache::default()),
+        }
+    }
+
+    fn detail_entry(path: &Path, display_name: &str) -> EntryInfo {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let is_symlink = metadata.is_symlink();
+        let target_metadata = is_symlink.then(|| fs::metadata(path).ok()).flatten();
+        EntryInfo {
+            display_name: display_name.into(),
+            render_name: display_name.into(),
+            actual_path: path.into(),
+            is_symlink,
+            is_dir: metadata.is_dir(),
+            is_target_dir: target_metadata.as_ref().is_some_and(fs::Metadata::is_dir),
+            is_hidden: display_name.starts_with('.'),
+            logical_size_str: "1.0G".into(),
+            true_size_str: "16.0K".into(),
+            dir_count_str: "2".into(),
+            file_count_str: "7".into(),
+            user_str: "工程".into(),
+            group_str: "grüp".into(),
+            time_str: "12 Oct  2025".into(),
+            final_size: 1024,
+            dir_count: 2,
+            file_count: 7,
+            sort_mtime: 0,
+            size_sort_name: display_name.into(),
+            type_rank: 0,
+            count_sort_key: 2,
+            symlink_target: is_symlink.then(|| fs::read_link(path).unwrap()),
+            broken_symlink: is_symlink && target_metadata.is_none(),
+            target_metadata,
+            metadata,
+            git_status: Some(('M', '?')),
+            repo_status: Some('+'),
+            repo_remote_status: Some('↑'),
+        }
+    }
+
+    #[test]
+    fn append_detailed_list_is_byte_identical_to_preoptimization_renderer() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let listing = root.path().join("listing");
+        fs::create_dir(&listing).unwrap();
+        fs::create_dir(listing.join("folder")).unwrap();
+        let long_name = format!("{}.tar.gz", "x".repeat(180));
+        let control_name = "é 工\n\t\u{85}\x1b\x7f";
+        for name in ["plain", "run", &long_name, control_name] {
+            fs::write(listing.join(name), b"payload").unwrap();
+        }
+        fs::set_permissions(listing.join("run"), fs::Permissions::from_mode(0o4751)).unwrap();
+        fs::write(listing.join("folder/target"), b"target").unwrap();
+        symlink("folder/target", listing.join("working")).unwrap();
+        symlink(listing.join("folder"), listing.join("absolute-link")).unwrap();
+        symlink("missing\n\x1b\x7f", listing.join("broken")).unwrap();
+        symlink("run", listing.join("executable-link")).unwrap();
+        symlink("folder/", listing.join("trailing-directory-link")).unwrap();
+        let fifo_path = listing.join("fifo");
+        let fifo_cstr = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        let socket_path = listing.join("socket");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let raw_name = std::ffi::OsStr::from_bytes(b"raw-\xff%\n");
+        fs::write(listing.join(raw_name), b"raw bytes").unwrap();
+        let mut entries = vec![
+            detail_entry(&listing, "."),
+            detail_entry(&listing.join(".."), ".."),
+            detail_entry(&listing.join("folder"), "folder"),
+            detail_entry(&listing.join("plain"), "plain"),
+            detail_entry(&listing.join("run"), "run"),
+            detail_entry(&listing.join(&long_name), &long_name),
+            detail_entry(&listing.join(control_name), control_name),
+            detail_entry(&listing.join("working"), "working"),
+            detail_entry(&listing.join("absolute-link"), "absolute-link"),
+            detail_entry(&listing.join("broken"), "broken"),
+            detail_entry(&listing.join(raw_name), &raw_name.to_string_lossy()),
+            detail_entry(&listing.join("executable-link"), "executable-link"),
+            detail_entry(
+                &listing.join("trailing-directory-link"),
+                "trailing-directory-link",
+            ),
+            detail_entry(&fifo_path, "fifo"),
+            detail_entry(&socket_path, "socket"),
+        ];
+        entries[3].user_str = "user-name-with-a-long-column".into();
+        entries[3].group_str = "group-name-with-a-long-column".into();
+        entries[3].true_size_str = "124.0G".into();
+        entries[4].file_count_str = "12345".into();
+        let ordinary = [
+            DetailColumn::Perms,
+            DetailColumn::SizeTrue,
+            DetailColumn::Owner,
+            DetailColumn::Time,
+        ];
+        let reordered = [
+            DetailColumn::Git,
+            DetailColumn::Group,
+            DetailColumn::Perms,
+            DetailColumn::FileCount,
+            DetailColumn::Time,
+            DetailColumn::Owner,
+            DetailColumn::SizeLogical,
+            DetailColumn::DirCount,
+            DetailColumn::SizeTrue,
+        ];
+        let repeated = [
+            DetailColumn::SizeTrue,
+            DetailColumn::Perms,
+            DetailColumn::SizeTrue,
+        ];
+        for flags in 0..256 {
+            let mut ctx = detail_context(&listing);
+            ctx.color_enabled = flags & 1 != 0;
+            ctx.hyperlink = flags & 2 != 0;
+            ctx.absolute = flags & 4 != 0;
+            ctx.classify = flags & 8 != 0;
+            ctx.show_targets = flags & 16 != 0;
+            ctx.header = flags & 32 != 0;
+            ctx.reverse = flags & 64 != 0;
+            ctx.omit_name = flags & 128 != 0;
+            for entry in &mut entries {
+                entry.render_name = if ctx.absolute {
+                    normalize_path_lexical(&entry.actual_path)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    entry.display_name.clone()
+                };
+            }
+            for columns in [
+                ordinary.as_slice(),
+                reordered.as_slice(),
+                repeated.as_slice(),
+                &[],
+            ] {
+                let old = legacy_print_detailed_list(&entries, &ctx, columns);
+                let appended = print_detailed_list(&entries, &ctx, columns);
+                assert_eq!(appended, old, "flags={flags}, columns={columns:?}");
+            }
+        }
+        let mut ctx = detail_context(&listing);
+        ctx.hyperlink = true;
+        for entry in &mut entries {
+            entry.render_name.clone_from(&entry.display_name);
+        }
+        let parent = print_detailed_list(&entries[1..2], &ctx, &[]);
+        assert!(parent.contains(&format!("?select={}", root.path().display())));
+        let direct = print_detailed_list(&entries[2..3], &ctx, &[]);
+        assert!(!direct.contains("?select="));
+        assert!(direct.contains("folder/"));
+        let broken = print_detailed_list(&entries[9..10], &ctx, &[]);
+        assert_eq!(broken, "broken@ -> missing\\n\\u{1b}\\x7f\n");
+    }
+
+    #[test]
+    fn append_git_columns_preserve_partial_modes_and_missing_statuses() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        fs::write(&path, b"payload").unwrap();
+        let mut entry = detail_entry(&path, "file");
+        for missing in [false, true] {
+            if missing {
+                entry.git_status = None;
+                entry.repo_remote_status = None;
+                entry.repo_status = None;
+            }
+            for flags in 0..8 {
+                for color in [false, true] {
+                    let mut ctx = detail_context(root.path());
+                    ctx.color_enabled = color;
+                    ctx.show_git = flags & 1 != 0;
+                    ctx.show_git_remote = flags & 2 != 0;
+                    ctx.show_git_repos = flags & 4 != 0;
+                    ctx.header = true;
+                    for columns in [
+                        &[DetailColumn::Git][..],
+                        &[DetailColumn::Owner, DetailColumn::Git, DetailColumn::Time][..],
+                    ] {
+                        assert_eq!(
+                            print_detailed_list(std::slice::from_ref(&entry), &ctx, columns),
+                            legacy_print_detailed_list(std::slice::from_ref(&entry), &ctx, columns),
+                            "flags={flags}, color={color}, missing={missing}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_permission_fragments_match_all_special_bit_combinations() {
+        let styles = PermissionStyleFragments::new();
+        let mut output = String::new();
+        for mode in 0..=0o7777 {
+            for color in [false, true] {
+                output.clear();
+                append_permissions(&mut output, mode, color.then_some(&styles));
+                assert_eq!(
+                    output,
+                    format_permissions(mode, color),
+                    "mode={mode:o}, color={color}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_fields_and_escape_rules_preserve_unicode_and_control_bytes() {
+        for text in [
+            "",
+            "ascii",
+            "工程",
+            "é \n\t",
+            "\x00\x1b\x7f\u{85}",
+            "\x1b[0m",
+        ] {
+            let mut escaped = String::from("prefix");
+            append_escaped_terminal_text(&mut escaped, text);
+            assert_eq!(escaped, format!("prefix{}", escape_terminal_text(text)));
+            for width in [0, 1, 8, 80] {
+                for right in [false, true] {
+                    let expected = if right {
+                        format!("{text:>width$}")
+                    } else {
+                        format!("{text:<width$}")
+                    };
+                    let mut plain = String::from("prefix");
+                    append_padded_text(&mut plain, text, width, right);
+                    assert_eq!(plain, format!("prefix{expected}"));
+                    let mut styled = String::from("prefix");
+                    append_styled_field(
+                        &mut styled,
+                        text,
+                        width,
+                        right,
+                        nu_ansi_term::Color::LightCyan.bold(),
+                        true,
+                    );
+                    assert_eq!(
+                        styled,
+                        format!(
+                            "prefix{}",
+                            nu_ansi_term::Color::LightCyan.bold().paint(&expected)
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_name_scratch_reuses_storage_for_shorter_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let long_name = "x".repeat(200);
+        fs::write(root.path().join(&long_name), b"long").unwrap();
+        fs::write(root.path().join("x"), b"short").unwrap();
+        let mut ctx = detail_context(root.path());
+        ctx.absolute = true;
+        ctx.hyperlink = true;
+        ctx.color_enabled = true;
+        let mut scratch = NameRenderBuffers::default();
+        let mut output = String::new();
+        for name in [&long_name, "x"] {
+            let path = root.path().join(name);
+            let entry = detail_entry(&path, &path.to_string_lossy());
+            append_detailed_entry_name(&mut output, &entry, &ctx, &mut scratch);
+            if name == long_name {
+                let pointers = [
+                    scratch.display.as_ptr(),
+                    scratch.escaped_path.as_ptr(),
+                    scratch.basename.as_ptr(),
+                    scratch.styled_prefix.as_ptr(),
+                    scratch.styled_leaf.as_ptr(),
+                ];
+                output.clear();
+                let short_path = root.path().join("x");
+                let short = detail_entry(&short_path, &short_path.to_string_lossy());
+                append_detailed_entry_name(&mut output, &short, &ctx, &mut scratch);
+                assert_eq!(
+                    pointers,
+                    [
+                        scratch.display.as_ptr(),
+                        scratch.escaped_path.as_ptr(),
+                        scratch.basename.as_ptr(),
+                        scratch.styled_prefix.as_ptr(),
+                        scratch.styled_leaf.as_ptr()
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dot_pinning_is_stable_and_handles_duplicate_names() {
+        let mut names = ["z", "..", "b", ".", "a", "..", ".", "c"];
+        pin_dot_entries_in_place(&mut names, |name| name);
+        assert_eq!(names, [".", ".", "..", "..", "z", "b", "a", "c"]);
+        let mut empty: [&str; 0] = [];
+        pin_dot_entries_in_place(&mut empty, |name| name);
+    }
 
     #[test]
     fn lexical_path_normalization_removes_redundant_components() {

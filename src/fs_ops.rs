@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 #[path = "fsx_scan.rs"]
 mod fsx_scan;
-pub(crate) use fsx_scan::{RecursiveStats, collect_recursive_stats_checked};
+pub(crate) use fsx_scan::{
+    RecursiveStats, collect_recursive_listing_stats_checked, collect_recursive_root_stats_checked,
+};
 
 const NTFS_FS_TYPES: [&str; 3] = ["ntfs", "ntfs3", "fuseblk"];
 
@@ -1055,18 +1057,57 @@ fn collect_recursive_stats_from_index(
     Option<u64>,
     Option<(u64, u64)>,
 )> {
-    let (batch, entries) =
-        fsx::index::query_recursive_listing(base_path, dedupe_hardlinks, need_sizes)?;
+    collect_recursive_stats_from_prepared_index(
+        base_path,
+        None,
+        dedupe_hardlinks,
+        need_sizes,
+        need_counts,
+        top_entries,
+    )
+}
+
+#[cfg(feature = "index")]
+fn collect_recursive_stats_from_prepared_index(
+    base_path: &Path,
+    root_metadata: Option<&fs::Metadata>,
+    dedupe_hardlinks: bool,
+    need_sizes: bool,
+    need_counts: bool,
+    top_entries: &mut Option<fsx::scan::TopLevelMetadata>,
+) -> Option<(
+    HashMap<OsString, u64>,
+    HashMap<OsString, (u64, u64)>,
+    Option<u64>,
+    Option<(u64, u64)>,
+)> {
+    let (batch, entries) = if let Some(metadata) = root_metadata {
+        fsx::index::query_recursive_listing_prepared(
+            base_path,
+            metadata,
+            dedupe_hardlinks,
+            need_sizes,
+        )?
+    } else {
+        fsx::index::query_recursive_listing(base_path, dedupe_hardlinks, need_sizes)?
+    };
     *top_entries = Some(entries);
     let root = batch.root;
     let mut sizes = HashMap::new();
     let mut counts = HashMap::new();
     for (name, child_stats) in batch.children {
-        if need_sizes {
-            sizes.insert(name.clone(), child_stats.allocated_size);
-        }
-        if need_counts {
-            counts.insert(name, (child_stats.dirs, child_stats.files));
+        match (need_sizes, need_counts) {
+            (true, true) => {
+                sizes.insert(name.clone(), child_stats.allocated_size);
+                counts.insert(name, (child_stats.dirs, child_stats.files));
+            }
+            (true, false) => {
+                sizes.insert(name, child_stats.allocated_size);
+            }
+            (false, true) => {
+                counts.insert(name, (child_stats.dirs, child_stats.files));
+            }
+            (false, false) => {}
         }
     }
     Some((
@@ -1080,6 +1121,23 @@ fn collect_recursive_stats_from_index(
 #[cfg(not(feature = "index"))]
 fn collect_recursive_stats_from_index(
     _base_path: &Path,
+    _dedupe_hardlinks: bool,
+    _need_sizes: bool,
+    _need_counts: bool,
+    _top_entries: &mut Option<fsx::scan::TopLevelMetadata>,
+) -> Option<(
+    HashMap<OsString, u64>,
+    HashMap<OsString, (u64, u64)>,
+    Option<u64>,
+    Option<(u64, u64)>,
+)> {
+    None
+}
+
+#[cfg(not(feature = "index"))]
+fn collect_recursive_stats_from_prepared_index(
+    _base_path: &Path,
+    _root_metadata: Option<&fs::Metadata>,
     _dedupe_hardlinks: bool,
     _need_sizes: bool,
     _need_counts: bool,
@@ -1185,7 +1243,7 @@ mod tests {
 
         let RecursiveStats {
             sizes, root_size, ..
-        } = collect_recursive_stats_checked(&root, true, true, true, false);
+        } = fsx_scan::collect_recursive_stats_checked(&root, true, true, true, false);
         let root_allocated = on_disk_size(&fs::symlink_metadata(&root).unwrap());
         let a_allocated = on_disk_size(&fs::symlink_metadata(root.join("a")).unwrap());
         let b_allocated = on_disk_size(&fs::symlink_metadata(root.join("b")).unwrap());

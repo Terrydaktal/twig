@@ -20,3 +20,6 @@ lscolors = "0.21.0"
 ntfs = "0.4.0"
 nu-ansi-term = "0.50.3"
 rayon = "1.11.0"
+
+[dev-dependencies]
+tempfile = "3.23.0"

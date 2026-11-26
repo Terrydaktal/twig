@@ -151,7 +151,7 @@ pub(crate) struct Cli {
     #[arg(short = 'f', long = "git-fetch")]
     pub(crate) git_fetch: bool,
 
-    /// Show true size: files use allocated blocks; dirs use recursive allocated blocks including hidden descendants (auto-sorts by size ascending)
+    /// Show true size: files use allocated blocks; dirs use recursive allocated blocks including hidden descendants (auto-sorts by size ascending; largest last)
     #[arg(short = 'S', long = "true-size")]
     pub(crate) true_size: bool,
 
@@ -235,33 +235,8 @@ fn push_long_shorthand_columns(columns: &mut Vec<DetailColumn>) {
     push_unique_column(columns, DetailColumn::Time);
 }
 
-pub(crate) fn dot_entry_rank(name: &str) -> Option<u8> {
-    match name {
-        "." => Some(0),
-        ".." => Some(1),
-        _ => None,
-    }
-}
-
-pub(crate) fn pin_dot_entries_top(entries: &mut Vec<EntryInfo>) {
-    if entries.is_empty() {
-        return;
-    }
-
-    let mut pinned: Vec<(u8, EntryInfo)> = Vec::new();
-    let mut rest: Vec<EntryInfo> = Vec::with_capacity(entries.len());
-
-    for entry in entries.drain(..) {
-        if let Some(rank) = dot_entry_rank(&entry.display_name) {
-            pinned.push((rank, entry));
-        } else {
-            rest.push(entry);
-        }
-    }
-
-    pinned.sort_by_key(|(rank, _)| *rank);
-    entries.extend(pinned.into_iter().map(|(_, entry)| entry));
-    entries.extend(rest);
+pub(crate) fn pin_dot_entries_top(entries: &mut [EntryInfo]) {
+    crate::render::pin_dot_entries_in_place(entries, |entry| &entry.display_name);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,7 +414,13 @@ pub(crate) fn build_context_and_sort_state(cli: &Cli) -> (Context, bool, bool, b
             }
         }
     };
-    let implicit_ascending_sort = implicit_sort.is_some();
+    // The base size/date/count comparators are descending. Implicit display
+    // modes reverse them so the historical default is ascending (largest last);
+    // an explicit -r then reverses that order to largest first.
+    let implicit_reverse_sort = matches!(
+        implicit_sort,
+        Some(ImplicitSort::Counts | ImplicitSort::TrueSize | ImplicitSort::Date)
+    );
     let sort_counts_total = matches!(implicit_sort, Some(ImplicitSort::Counts));
     let pin_dot_entries = !sort_explicit && implicit_sort.is_none();
     let piped_output = !io::stdout().is_terminal();
@@ -486,14 +467,14 @@ pub(crate) fn build_context_and_sort_state(cli: &Cli) -> (Context, bool, bool, b
         column_preference: parsed_args.columns,
         sort_by: effective_sort,
         sort_counts_total,
-        sort_reverse: cli.reverse ^ implicit_ascending_sort,
+        sort_reverse: cli.reverse ^ implicit_reverse_sort,
         cwd,
         hyperlink_cache: RefCell::new(fsx::terminal::HyperlinkCache::default()),
     };
     (
         ctx,
         sort_explicit,
-        implicit_ascending_sort,
+        implicit_reverse_sort,
         pin_dot_entries,
         piped_output,
     )
