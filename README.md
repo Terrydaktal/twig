@@ -3,7 +3,7 @@
 `twig` is a single-binary Rust CLI that lists one directory level (`max_depth = 1`) with optional long-format metadata, sorting, Git integration, symlink target rendering, hyperlink support, path caching for shell tooling, and NTFS-aware recursive stats fast paths.
 
 The `index` Cargo feature is enabled by default for indexed recursive statistics. Build with
-`cargo build --release -p twig --no-default-features` for an SQLite-free live-only binary; the
+`cargo build --locked --release -p twig --no-default-features` for an SQLite-free live-only binary; the
 filesystem scanner remains available and simply skips the index fast path.
 
 ## Justification
@@ -35,7 +35,7 @@ The complete date field uses the shared dim terminal style.
 
 ```text
 .
-├── Cargo.toml          # member crate metadata and dependencies
+├── Cargo.toml          # standalone crate metadata and dependencies
 ├── src/
 │   ├── main.rs         # process entry point and module wiring
 │   ├── app.rs          # listing orchestration, sorting, entry construction and cache coordination
@@ -44,7 +44,7 @@ The complete date field uses the shared dim terminal style.
 │   ├── git.rs          # Git status, repository markers, remote state and fetch operations
 │   ├── model.rs        # shared entry and filesystem data structures
 │   └── render.rs       # fast paths, detailed/grid output, styling and hyperlinks
-└── ../../target/       # workspace build artifacts (ignored in git)
+└── target/       # local build artifacts (ignored in git)
 ```
 
 ### File Responsibilities
@@ -68,28 +68,36 @@ The complete date field uses the shared dim terminal style.
 - `src/render.rs`
   - Owns the large-directory fast paths, list/grid rendering, LS_COLORS,
     hyperlinks, symlink targets, permissions, sizes, and raw path caches.
-- `../../.cargo/config.toml`
-  - Keeps workspace release artifacts portable; opt into local CPU tuning with
+- `.cargo/config.toml`
+  - Keeps release artifacts portable; opt into local CPU tuning with
     `RUSTFLAGS='-C target-cpu=native'` only for machine-specific benchmarks
 
 ## Build, Run, Install
 
 ### Build (release)
 
+Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
+at the exact Git revision in `Cargo.toml` and `Cargo.lock`. Building this
+repository does not require a sibling checkout or a custom Git configuration.
+
+CI tests the default and minimal release binaries on Linux and cross-builds
+the no-default-feature ARM64 Android binary. To run the CLI tests locally,
+build the release binary and run `python3 -B -m unittest discover -s tests/output_contract -v`.
+
 ```bash
-cargo build --release
+cargo build --locked --release
 ```
 
 Binary:
 
 ```text
-../../target/release/twig
+target/release/twig
 ```
 
 ### Run
 
 ```bash
-../../target/release/twig [OPTIONS] [PATH]
+target/release/twig [OPTIONS] [PATH]
 ```
 
 Default path is `.`.
@@ -313,37 +321,37 @@ Detailed row columns are assembled left-to-right as enabled:
 
 ```bash
 # Fast type-sorted top-level list
-../../target/release/twig
+target/release/twig
 
 # Long view equivalent to -Lptos --show-targets
-../../target/release/twig -l ~/Dev
+target/release/twig -l ~/Dev
 
 # Include hidden files and classify entries
-../../target/release/twig -aF ~
+target/release/twig -aF ~
 
 # List-only mode without metadata columns
-../../target/release/twig -L ~/Dev
+target/release/twig -L ~/Dev
 
 # Show symlink targets in compact mode
-../../target/release/twig -x /home/lewis/.local/bin/twig
+target/release/twig -x /home/lewis/.local/bin/twig
 
 # True size with hardlink dedupe (default)
-../../target/release/twig -S ~/Downloads
+target/release/twig -S ~/Downloads
 
 # True size without hardlink dedupe
-../../target/release/twig -S -H ~/Downloads
+target/release/twig -S -H ~/Downloads
 
 # Git-aware long listing
-../../target/release/twig -l --git .
+target/release/twig -l --git .
 
 # Show Git root status for child directories (same --git flag)
-../../target/release/twig -l --git ~/src
+target/release/twig -l --git ~/src
 
 # Reverse by date
-../../target/release/twig --sort time -r
+target/release/twig --sort time -r
 
 # Emit shell cache files for last shown dirs/files
-../../target/release/twig --cache-raw ~/Dev
+target/release/twig --cache-raw ~/Dev
 ```
 
 ## Dependencies
@@ -375,11 +383,11 @@ traversal, Twig's one-level listing fast paths, sorting, and presentation policy
 
 ```bash
 cargo fmt
-cargo build --release
-cargo test
+cargo build --locked --release
+cargo test --locked
+python3 -B -m unittest discover -s tests/output_contract -v
 ```
 
 Unit tests cover CLI aliases and mode separation, Git status translation,
 filesystem block rounding/hidden-name handling, and rendering path/size
-formatting. Larger output behavior is still checked with fixture directories
-and manual command checks.
+formatting. The output contract suite runs against the standalone release binary using private fixtures, a reviewed golden and a real PTY.
