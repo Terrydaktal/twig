@@ -1,3 +1,4 @@
+/.app-version/
 /target/
 /twig
 *.swp
