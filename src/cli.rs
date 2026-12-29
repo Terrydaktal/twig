@@ -68,11 +68,16 @@ pub(crate) struct Cli {
     pub(crate) list: bool,
 
     /// Only show directories in the listed folder
-    #[arg(short = 'd', long = "dirs-only")]
+    #[arg(long = "dirs-only")]
     pub(crate) dirs_only: bool,
 
     /// List the directory itself, not its contents
-    #[arg(short = 'n', long = "no-traverse")]
+    #[arg(
+        short = 'd',
+        long = "directory",
+        visible_short_alias = 'n',
+        visible_alias = "no-traverse"
+    )]
     pub(crate) no_traverse: bool,
 
     /// Show permissions
@@ -140,7 +145,7 @@ pub(crate) struct Cli {
     pub(crate) absolute: bool,
 
     /// Dereference symlink targets for size/time calculations
-    #[arg(short = '1', long = "dereference")]
+    #[arg(short = 'y', visible_short_alias = '1', long = "dereference")]
     pub(crate) dereference: bool,
 
     /// Show Git columns: file status in repos and repo-root status for listed repo dirs
@@ -174,7 +179,7 @@ pub(crate) struct Cli {
     pub(crate) header: bool,
 
     /// Omit the rendered name column (used for metadata-only output)
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub(crate) omit_name: bool,
 
     /// Resolve and render external commands in the native `which` format
@@ -503,13 +508,63 @@ mod tests {
 
     #[test]
     fn directory_modes_remain_distinct() {
-        let dirs_only = Cli::try_parse_from(["twig", "-d"]).unwrap();
-        let no_traverse = Cli::try_parse_from(["twig", "-n"]).unwrap();
-
+        let dirs_only = Cli::try_parse_from(["twig", "--dirs-only"]).unwrap();
         assert!(dirs_only.dirs_only);
         assert!(!dirs_only.no_traverse);
-        assert!(no_traverse.no_traverse);
-        assert!(!no_traverse.dirs_only);
+        for flag in ["-d", "--directory", "-n", "--no-traverse"] {
+            let directory = Cli::try_parse_from(["twig", flag]).unwrap();
+            assert!(directory.no_traverse, "{flag}");
+            assert!(!directory.dirs_only, "{flag}");
+        }
+    }
+
+    #[test]
+    fn list_and_date_short_flags_stay_compatible() {
+        for date in ["-T", "-D"] {
+            let cli = Cli::try_parse_from(["twig", "-L", date]).unwrap();
+            assert!(cli.list && cli.date_sort);
+            assert!(!cli.dirs_only && !cli.dereference);
+        }
+    }
+
+    #[test]
+    fn short_options_parse_and_help_distinguishes_aliases() {
+        use clap::CommandFactory;
+
+        let cli = Cli::try_parse_from(["twig", "-n1bfSHv"]).unwrap();
+        assert!(cli.no_traverse && cli.dereference && cli.absolute && cli.git_fetch);
+        assert!(cli.true_size && !cli.dedupe_hardlinks && cli.header);
+
+        let help = Cli::command().render_help().to_string();
+        for (long, legacy) in [
+            ("--directory", "-n"),
+            ("--directory", "--no-traverse"),
+            ("--dereference", "-1"),
+            ("--absolute", "-b"),
+        ] {
+            let option = help.lines().find(|line| line.contains(long)).unwrap();
+            assert!(
+                option
+                    .split_whitespace()
+                    .any(|part| part.trim_matches([',', '[', ']']) == legacy),
+                "{legacy} missing from {option}"
+            );
+        }
+        for primary in [
+            "-f, --git-fetch",
+            "-v, --header",
+            "-H, --no-dedupe-hardlinks",
+        ] {
+            assert!(
+                help.lines()
+                    .any(|line| line.trim_start().starts_with(primary)),
+                "{primary} missing from help"
+            );
+        }
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with("--omit-name "))
+        );
     }
 
     #[test]

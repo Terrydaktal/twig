@@ -81,18 +81,19 @@ class TwigOutputContractTests(unittest.TestCase):
         self.assertNotIn("..", names)
         self.assertIn(".hidden", names)
 
-    def test_no_traverse_and_dirs_only_have_distinct_semantics(self) -> None:
-        no_traverse = run_tool(
-            "twig",
-            ["-n", "-L", "--color", "never", "--hyperlink=never", self.fixture.src],
-        )
-        self.assertEqual(no_traverse.returncode, 0, no_traverse.plain)
-        self.assertIn("src", no_traverse.plain)
-        self.assertNotIn("a.txt", no_traverse.plain)
+    def test_directory_and_dirs_only_have_distinct_semantics(self) -> None:
+        for flag in ("-d", "--directory", "-n", "--no-traverse"):
+            with self.subTest(flag=flag):
+                directory = run_tool(
+                    "twig",
+                    [flag, "-L", "--color", "never", "--hyperlink=never", self.fixture.src],
+                )
+                self.assertEqual(directory.returncode, 0, directory.plain)
+                self.assertEqual(twig_names(directory), {"src"}, directory.plain)
 
         dirs = run_tool(
             "twig",
-            ["-a", "-d", "-L", "-F", "--color", "never", "--hyperlink=never", self.fixture.src],
+            ["-a", "--dirs-only", "-L", "-F", "--color", "never", "--hyperlink=never", self.fixture.src],
         )
         self.assertEqual(dirs.returncode, 0, dirs.plain)
         self.assertIn("empty/", dirs.plain)
@@ -154,7 +155,7 @@ class TwigOutputContractTests(unittest.TestCase):
         option_groups = (
             ((), ("-a",), ("-A",)),
             ((), ("-L",), ("-l",)),
-            ((), ("-d",), ("-n",)),
+            ((), ("--dirs-only",), ("-d",)),
             ((), ("-p",), ("-s",)),
             ((), ("-c",), ("-t",)),
             ((), ("-F",), ("-x",)),

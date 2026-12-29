@@ -23,7 +23,7 @@ filesystem scanner remains available and simply skips the index fast path.
 11. `-L` – one file per line view. `twig` force‑enables list mode when piped, when `--header` is used, or when any detail columns are active.
 12. `-a -S` shows `.` (not `..`) and gives `.` full recursive true size.
 13. `-s` in `twig` shows logical size of files and allocated blocks for directories and `-S` shows allocated block size of files and true recursive sizes of directories.
-14. `-H`, `--no-dedupe-hardlinks` – toggle for `-S` hardlink deduplication.
+14. `--no-dedupe-hardlinks` – toggle for `-S` hardlink deduplication.
 15. Recursive totals include hidden descendants even when hidden entries are not displayed.
 16. `--git-fetch` fetches the current repository when inside one, plus immediate child repository roots.
 
@@ -112,14 +112,15 @@ From `twig --help`:
 - `-A, --almost-all` list hidden but exclude `.` and `..`
 - `-l, --long` shorthand for `-Lptos --show-targets`
 - `-L, --list` force one-entry-per-line list mode
-- `-d, --dirs-only` show only directories in the listed folder
-- `-n, --no-traverse` list a directory entry itself (do not list its contents)
+- `-d, --directory` list the directory itself, not its contents
+- `--dirs-only` show only directory entries in the listed folder
 - `-p, --permissions` show permission bits
 - `-s, --size` show logical file size and allocated dir size
 - `-c, --counts` show recursive dir/file counts for directory entries; auto-sorts by total files + dirs ascending
 - `-o, --owner` show file owner
 - `-g, --group` show group
 - `-t, --modified` show mtime
+- `-T, --date-sort` sort by modification time, oldest first (`-D` also works)
 - `-F, --classify` append classifier (`/`, `@`, `*`, etc.)
 - `--sort <name|type|time|size|dircount|filecount>` sort key (default `type`; `date` aliases `time`)
 - `-r, --reverse` reverse listing order
@@ -129,14 +130,19 @@ From `twig --help`:
 - `-G, --git` smart Git columns:
   - file staged/unstaged status when listing path is in a Git repo
   - repo-root status markers when listed entries include Git repo roots
-- `-1, --dereference` use symlink target size/time fields for `-s`/`-S`/`-t`
+- `-y, --dereference` use symlink target size/time fields for `-s`/`-S`/`-t`
 - `-S, --true-size` show allocated file size + recursive allocated dir size; auto-sorts by size ascending (largest last; use `-r` for largest first)
 - `-H, --no-dedupe-hardlinks` disable hardlink dedupe for `-S`
 - `-f, --git-fetch` fetch the current and immediately nested Git repositories
-- `--header` show list headers (moved to bottom with `-r`)
+- `-v, --header` show list headers (moved to bottom with `-r`)
+- `--omit-name` hide the name column for metadata-only output
 - `--color <always|auto|never>` control ANSI color rendering
 - `--cache-raw` write listed full paths for dirs/files to `/tmp/fzf-history-$USER/...`
 - `--which COMMAND...` resolve external executables through `PATH` and render the native command-inspection view. It reports external files only; shell aliases, functions, and builtins are outside Twig's scope.
+
+If you previously used `-d` to filter out files, use `--dirs-only` instead.
+`-n` and `--no-traverse` still mean `--directory`; `-1` still means
+`--dereference`. Help also lists `-b` as an alias for `--absolute`.
 
 ## Operation Pipeline (Execution Order)
 
@@ -197,7 +203,7 @@ Environment controls:
 - `-s` / `--size`
   - Files: logical byte size (`metadata.len()`)
   - Dirs: allocated blocks for that directory entry (`st_blocks * 512`)
-  - With `-d` on symlink entries:
+  - With `-y` on symlink entries:
     - symlink -> file: logical target file size
     - symlink -> dir: allocated blocks of target directory
 
@@ -205,7 +211,7 @@ Environment controls:
   - Files: allocated blocks (`st_blocks * 512`)
   - Dirs: recursive allocated total (directory + descendants)
   - In `-a -S`, injected `.` shows the listing directory's full recursive total
-  - With `-d` on symlink entries:
+  - With `-y` on symlink entries:
     - symlink -> file: allocated blocks of target file
     - symlink -> dir: recursive allocated total of target directory
 
@@ -218,7 +224,7 @@ for the listed root and once independently within each immediate child. This
 keeps child totals stable when hardlinks cross between sibling directories.
 
 - Default: dedupe on
-- `-H` / `--no-dedupe-hardlinks`: dedupe off
+- `--no-dedupe-hardlinks`: dedupe off
 
 ## Git Integration
 
@@ -332,6 +338,10 @@ target/release/twig -aF ~
 # List-only mode without metadata columns
 target/release/twig -L ~/Dev
 
+# Inspect the directory itself, or list just its subdirectories
+target/release/twig -ld ~/Dev
+target/release/twig --dirs-only ~/Dev
+
 # Show symlink targets in compact mode
 target/release/twig -x /home/lewis/.local/bin/twig
 
@@ -339,7 +349,7 @@ target/release/twig -x /home/lewis/.local/bin/twig
 target/release/twig -S ~/Downloads
 
 # True size without hardlink dedupe
-target/release/twig -S -H ~/Downloads
+target/release/twig -S --no-dedupe-hardlinks ~/Downloads
 
 # Git-aware long listing
 target/release/twig -l --git .

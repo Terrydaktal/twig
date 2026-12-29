@@ -293,12 +293,15 @@ fn dereferenced_symlink_root_uses_the_precomputed_root_totals() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let expected_size = allocated_sum(&[target.as_path(), child.as_path(), file.as_path()]);
-    let output = run_twig(&link, &["-1", "-n"]);
-    assert_success(&output);
-    assert_eq!(
-        stats_rows(&output)["root-link"],
-        expected_row(expected_size, 2, 1)
-    );
+    for flag in ["-y", "--dereference", "-1"] {
+        let output = run_twig(&link, &[flag, "-d"]);
+        assert_success(&output);
+        assert_eq!(
+            stats_rows(&output)["root-link"],
+            expected_row(expected_size, 2, 1),
+            "{flag}"
+        );
+    }
 }
 
 #[test]
