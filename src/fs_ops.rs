@@ -233,6 +233,17 @@ fn ntfs_scan_subtree_record(
     (local_size, global_size, total_dirs, total_files)
 }
 
+fn ntfs_scan_threads(root: &Path) -> usize {
+    std::env::var("TWIG_NTFS_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            let limit = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            fsx::storage::for_path(root).scan_threads(limit)
+        })
+}
+
 fn collect_recursive_stats_ntfs_mft(
     base_path: &Path,
     show_hidden: bool,
@@ -265,14 +276,7 @@ fn collect_recursive_stats_ntfs_mft(
         .ok_or_else(|| io::Error::other("base directory not found in mft"))?;
 
     let block_size = fs_block_size(&canonical_base);
-    let available_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let ntfs_threads = std::env::var("TWIG_NTFS_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| available_threads.min(4).max(1));
+    let ntfs_threads = ntfs_scan_threads(&canonical_base);
     let mut recursive_sizes: HashMap<OsString, u64> = HashMap::new();
     let mut recursive_counts: HashMap<OsString, (u64, u64)> = HashMap::new();
     let mut top_level_dirs: Vec<(OsString, u64)> = Vec::new();
@@ -611,14 +615,7 @@ fn collect_recursive_stats_ntfs(
     let mut top_level_dirs: Vec<(OsString, PathBuf)> = Vec::new();
     let mut root_dirs_count = 0u64;
     let mut root_files_count = 0u64;
-    let available_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let ntfs_threads = std::env::var("TWIG_NTFS_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| available_threads.min(4).max(1));
+    let ntfs_threads = ntfs_scan_threads(&canonical_base);
     let shared_seen = if need_sizes && dedupe_hardlinks {
         Some(Arc::new(Mutex::new(HashSet::<(u64, u64)>::new())))
     } else {

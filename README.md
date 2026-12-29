@@ -186,8 +186,8 @@ When the listing path is on `ntfs`, `ntfs3`, or `fuseblk`:
 
 Environment controls:
 
-- `TWIG_SCAN_THREADS=<n>`: overrides live recursive scanner worker count (defaults to up to 16 available CPUs).
-- `TWIG_NTFS_THREADS=<n>`: overrides NTFS recursive scanner worker count.
+- `TWIG_SCAN_THREADS=<n>`: overrides live recursive scan workers. Defaults to 1 on rotational disks, up to 8 on other SSDs and up to 16 on NVMe or unknown storage. Linux and Android single-directory `-S` listings on NVMe can use up to 32 workers. Flat directories on supported filesystems can use a serial walk. Fresh indexed results need no live walk.
+- `TWIG_NTFS_THREADS=<n>`: overrides NTFS recursive scan workers (1 on rotational disks, otherwise up to 4).
 - `TWIG_NTFS_DEBUG=1`: prints whether MFT fast path was enabled or unavailable.
 
 ## Size Semantics

@@ -42,6 +42,8 @@ fn choose_scan_threads(
     configured: Option<usize>,
     filesystem: Option<&str>,
     links: Option<u64>,
+    size_listing: bool,
+    storage: impl FnOnce() -> fsx::storage::StorageKind,
 ) -> usize {
     configured.unwrap_or_else(|| {
         // These disk filesystems report two links for a directory without
@@ -51,13 +53,20 @@ fn choose_scan_threads(
         if matches!(filesystem, Some("ext2" | "ext3" | "ext4" | "xfs")) && links == Some(2) {
             1
         } else {
-            std::thread::available_parallelism().map_or(1, |value| value.get().clamp(1, 16))
+            let device = storage();
+            let available = std::thread::available_parallelism().map_or(1, usize::from);
+            // The physical listing walker issues directory-relative statx calls
+            // without sending every descendant through the ordered iterator.
+            if size_listing
+                && cfg!(any(target_os = "linux", target_os = "android"))
+                && device == fsx::storage::StorageKind::Nvme
+            {
+                available.min(32)
+            } else {
+                device.scan_threads(available.min(16))
+            }
         }
     })
-}
-
-fn live_scan_threads() -> usize {
-    choose_scan_threads(configured_scan_threads(), None, None)
 }
 
 /// Only requested-root totals are retained. Overlapping live roots share one
@@ -166,19 +175,29 @@ pub(crate) fn collect_recursive_root_stats_checked(
             owner = requests.parent(id);
         }
     };
-    // Reuse a single invocation-local pool across disjoint forest roots. This
-    // avoids constructing a new pool for each command-line argument.
-    let threads = live_scan_threads();
-    let pool = (!requests.is_empty() && threads > 1)
-        .then(|| {
+    // Mixed roots should not force an HDD and an NVMe to use the same pool.
+    let configured = configured_scan_threads();
+    let mut pools = HashMap::new();
+    let mut devices = HashMap::new();
+    for (_, root) in requests.roots() {
+        let threads = choose_scan_threads(configured, None, None, false, || {
+            let Ok(meta) = root.metadata() else {
+                return fsx::storage::StorageKind::Unknown;
+            };
+            *devices
+                .entry(meta.dev())
+                .or_insert_with(|| fsx::storage::for_device_at(root, meta.dev()))
+        });
+        let pool = pools.entry(threads).or_insert_with(|| {
+            if threads == 1 {
+                return None;
+            }
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .ok()
                 .map(Arc::new)
-        })
-        .flatten();
-    for (_, root) in requests.roots() {
+        });
         let callback_requests = Arc::clone(&requests);
         let callback_totals = Arc::clone(&totals);
         let parallelism = pool.as_ref().map_or(jwalk::Parallelism::Serial, |pool| {
@@ -463,15 +482,18 @@ fn collect_recursive_listing_inner(
         },
         symlinks: fsx::scan::SymlinkMode::DoNotFollow,
         show_hidden,
-        // A 16-worker foreground cap restored the pre-refactor latency without
-        // the syscall contention measured at the full 32 logical CPUs.  The
-        // override makes unusually slow or remote mounts independently tunable.
         threads: choose_scan_threads(
             configured_scan_threads(),
             filesystem.as_deref(),
             metadata
                 .filter(|meta| meta.is_dir())
                 .map(fs::Metadata::nlink),
+            need_sizes && metadata.is_some_and(std::fs::Metadata::is_dir),
+            || {
+                metadata.map_or(fsx::storage::StorageKind::Unknown, |meta| {
+                    fsx::storage::for_device_at(&canonical_base, meta.dev())
+                })
+            },
         ),
         ..fsx::scan::ScanRequest::default()
     };
@@ -523,15 +545,36 @@ mod tests {
 
     #[test]
     fn flat_root_scheduling_is_only_an_automatic_known_filesystem_hint() {
-        let default = choose_scan_threads(None, None, None);
+        use fsx::storage::StorageKind::{Hdd, Unknown};
+        let default = choose_scan_threads(None, None, None, false, || Unknown);
+        assert_eq!(
+            choose_scan_threads(None, Some("btrfs"), Some(1), true, || Hdd),
+            1
+        );
+        assert_eq!(
+            choose_scan_threads(Some(7), Some("btrfs"), None, true, || panic!()),
+            7
+        );
         for filesystem in ["ext2", "ext3", "ext4", "xfs"] {
-            assert_eq!(choose_scan_threads(None, Some(filesystem), Some(2)), 1);
-            assert_eq!(choose_scan_threads(Some(7), Some(filesystem), Some(2)), 7);
+            assert_eq!(
+                choose_scan_threads(None, Some(filesystem), Some(2), true, || panic!()),
+                1
+            );
+            assert_eq!(
+                choose_scan_threads(Some(7), Some(filesystem), Some(2), true, || panic!()),
+                7
+            );
             for links in [None, Some(1), Some(3)] {
-                assert_eq!(choose_scan_threads(None, Some(filesystem), links), default);
+                assert_eq!(
+                    choose_scan_threads(None, Some(filesystem), links, true, || Unknown),
+                    default
+                );
             }
         }
-        assert_eq!(choose_scan_threads(None, Some("fuse"), Some(2)), default);
+        assert_eq!(
+            choose_scan_threads(None, Some("fuse"), Some(2), true, || Unknown),
+            default
+        );
     }
 
     #[test]
