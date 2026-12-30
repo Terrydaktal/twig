@@ -55,16 +55,13 @@ fn choose_scan_threads(
         } else {
             let device = storage();
             let available = std::thread::available_parallelism().map_or(1, usize::from);
-            // The physical listing walker issues directory-relative statx calls
-            // without sending every descendant through the ordered iterator.
-            if size_listing
-                && cfg!(any(target_os = "linux", target_os = "android"))
-                && device == fsx::storage::StorageKind::Nvme
-            {
-                available.min(32)
+            use fsx::storage::Workload;
+            let workload = if size_listing {
+                Workload::Listing
             } else {
-                device.scan_threads(available.min(16))
-            }
+                Workload::Metadata
+            };
+            workload.workers(device, available)
         }
     })
 }
@@ -144,7 +141,7 @@ pub(crate) fn collect_recursive_root_stats_checked(
             live.push(path.clone());
         }
     }
-    let requests = Arc::new(fsx::hierarchy::PathRequests::new(live));
+    let requests = fsx::hierarchy::PathRequests::new(live);
     #[derive(Default)]
     struct RootTotal {
         bytes: u64,
@@ -165,8 +162,7 @@ pub(crate) fn collect_recursive_root_stats_checked(
         overflowed: bool,
         hardlinks: Vec<(fsx::metadata::HardlinkKey, u64)>,
     }
-    let totals: Arc<Vec<Mutex<RootTotal>>> =
-        Arc::new((0..requests.len()).map(|_| Mutex::default()).collect());
+    let totals: Vec<Mutex<RootTotal>> = (0..requests.len()).map(|_| Mutex::default()).collect();
     let report_error = |path: &Path| {
         let mut owner = requests.owner(path);
         while let Some(id) = owner {
@@ -198,108 +194,110 @@ pub(crate) fn collect_recursive_root_stats_checked(
                 .ok()
                 .map(Arc::new)
         });
-        let callback_requests = Arc::clone(&requests);
-        let callback_totals = Arc::clone(&totals);
-        let parallelism = pool.as_ref().map_or(jwalk::Parallelism::Serial, |pool| {
-            jwalk::Parallelism::RayonExistingPool {
-                pool: Arc::clone(pool),
-                busy_timeout: None,
+        fsx::discovery::with_pool(root.to_owned(), pool.as_deref(), |directory, pending| {
+            use fsx::scan::walk::{self, Action};
+            let Some(directory_owner) = requests.owner(directory) else {
+                return;
+            };
+            let mut deltas: HashMap<usize, RootDelta> = HashMap::new();
+            // The root is not emitted by readdir. Twig includes its own inode
+            // and counts it as a directory, just like the indexed listing.
+            if directory == root {
+                let delta = deltas.entry(directory_owner).or_default();
+                delta.seen_root = true;
+                delta.dirs = u64::from(need_counts);
+                if need_sizes {
+                    match directory.symlink_metadata() {
+                        Ok(meta) => delta.bytes = fsx::allocated_size(&meta),
+                        Err(_) => delta.errors += 1,
+                    }
+                }
+            }
+            let mut visit = |child: &walk::Entry<'_>| {
+                let metadata = if need_sizes {
+                    match child.metadata() {
+                        Ok((meta, _)) => Some(meta),
+                        Err(_) => {
+                            report_error(&child.path());
+                            return Ok(Action::Skip);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let is_dir = metadata
+                    .as_ref()
+                    .map_or(child.kind, |meta| meta.kind)
+                    .is_dir();
+                let owner = if is_dir {
+                    let path = child.path();
+                    let owner = requests.owner(&path).unwrap_or(directory_owner);
+                    if requests.path(owner) == path {
+                        deltas.entry(owner).or_default().seen_root = true;
+                    }
+                    pending.push(path);
+                    owner
+                } else {
+                    directory_owner
+                };
+                let delta = deltas.entry(owner).or_default();
+                let bytes = metadata
+                    .as_ref()
+                    .map_or(0, |metadata| metadata.allocated_size);
+                let key = metadata
+                    .as_ref()
+                    .filter(|metadata| {
+                        dedupe_hardlinks
+                            && metadata.kind != fsx::metadata::EntryKind::Directory
+                            && metadata.is_hardlink_candidate()
+                    })
+                    .and_then(fsx::metadata::MetadataSnapshot::hardlink_key);
+                if let Some(key) = key {
+                    delta.hardlinks.push((key, bytes));
+                } else {
+                    delta.overflowed |= fsx::overflow::checked_add_u64(&mut delta.bytes, bytes);
+                }
+                if need_counts {
+                    let counter = if is_dir {
+                        &mut delta.dirs
+                    } else {
+                        &mut delta.files
+                    };
+                    delta.overflowed |= fsx::overflow::checked_add_u64(counter, 1);
+                }
+                Ok(Action::Visit)
+            };
+            let result = if need_sizes {
+                walk::read_for_metadata(directory, &mut visit)
+            } else {
+                walk::read(directory, None, &mut visit)
+            };
+            if result.is_err() {
+                report_error(directory);
+            }
+            for (entry_owner, delta) in deltas {
+                let mut owner = Some(entry_owner);
+                while let Some(id) = owner {
+                    let mut total = totals[id].lock().unwrap();
+                    total.seen_root |= id == entry_owner && delta.seen_root;
+                    total.overflowed |= delta.overflowed;
+                    let overflow = fsx::overflow::checked_add_u64(&mut total.bytes, delta.bytes);
+                    total.overflowed |= overflow;
+                    let overflow = fsx::overflow::checked_add_u64(&mut total.dirs, delta.dirs);
+                    total.overflowed |= overflow;
+                    let overflow = fsx::overflow::checked_add_u64(&mut total.files, delta.files);
+                    total.overflowed |= overflow;
+                    total.errors = total.errors.saturating_add(delta.errors);
+                    for &(key, bytes) in &delta.hardlinks {
+                        if total.seen.insert(key) {
+                            let overflow = fsx::overflow::checked_add_u64(&mut total.bytes, bytes);
+                            total.overflowed |= overflow;
+                        }
+                    }
+                    owner = requests.parent(id);
+                }
             }
         });
-        let walk = WalkDir::new(root)
-            .follow_links(false)
-            .skip_hidden(false)
-            .parallelism(parallelism)
-            .process_read_dir(move |depth, directory, _, children| {
-                // Stat outside aggregate locks so independent directories can
-                // perform their I/O concurrently. Memory is bounded by readdir.
-                let directory_owner = callback_requests.owner(directory);
-                let mut deltas: HashMap<usize, RootDelta> = HashMap::new();
-                for child in children.iter().filter_map(|child| child.as_ref().ok()) {
-                    // Files inherit their containing directory's owner. Only
-                    // directory/root entries can start a requested subtree.
-                    let path =
-                        (depth.is_none() || child.file_type().is_dir()).then(|| child.path());
-                    let owner = path
-                        .as_ref()
-                        .and_then(|path| callback_requests.owner(path))
-                        .or(directory_owner);
-                    let Some(owner) = owner else {
-                        continue;
-                    };
-                    let delta = deltas.entry(owner).or_default();
-                    let metadata = if need_sizes {
-                        match child.metadata() {
-                            Ok(metadata) => Some(fsx::metadata::metadata_snapshot(&metadata)),
-                            Err(_) => {
-                                delta.errors = delta.errors.saturating_add(1);
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let bytes = metadata
-                        .as_ref()
-                        .map_or(0, |metadata| metadata.allocated_size);
-                    let key = metadata
-                        .as_ref()
-                        .filter(|metadata| {
-                            dedupe_hardlinks
-                                && metadata.kind != fsx::metadata::EntryKind::Directory
-                                && metadata.is_hardlink_candidate()
-                        })
-                        .and_then(fsx::metadata::MetadataSnapshot::hardlink_key);
-                    if let Some(key) = key {
-                        delta.hardlinks.push((key, bytes));
-                    } else {
-                        delta.overflowed |= fsx::overflow::checked_add_u64(&mut delta.bytes, bytes);
-                    }
-                    if need_counts {
-                        let counter = if child.file_type().is_dir() {
-                            &mut delta.dirs
-                        } else {
-                            &mut delta.files
-                        };
-                        delta.overflowed |= fsx::overflow::checked_add_u64(counter, 1);
-                    }
-                    delta.seen_root |= path
-                        .as_ref()
-                        .is_some_and(|path| callback_requests.path(owner) == path);
-                }
-                for (entry_owner, delta) in deltas {
-                    let mut owner = Some(entry_owner);
-                    while let Some(id) = owner {
-                        let mut total = callback_totals[id].lock().unwrap();
-                        total.seen_root |= id == entry_owner && delta.seen_root;
-                        total.overflowed |= delta.overflowed;
-                        let overflow =
-                            fsx::overflow::checked_add_u64(&mut total.bytes, delta.bytes);
-                        total.overflowed |= overflow;
-                        let overflow = fsx::overflow::checked_add_u64(&mut total.dirs, delta.dirs);
-                        total.overflowed |= overflow;
-                        let overflow =
-                            fsx::overflow::checked_add_u64(&mut total.files, delta.files);
-                        total.overflowed |= overflow;
-                        total.errors = total.errors.saturating_add(delta.errors);
-                        for &(key, bytes) in &delta.hardlinks {
-                            if total.seen.insert(key) {
-                                let overflow =
-                                    fsx::overflow::checked_add_u64(&mut total.bytes, bytes);
-                                total.overflowed |= overflow;
-                            }
-                        }
-                        owner = callback_requests.parent(id);
-                    }
-                }
-            });
-        for entry in walk {
-            match entry {
-                Ok(entry) if entry.read_children_error.is_some() => report_error(&entry.path()),
-                Err(error) => report_error(error.path().unwrap_or(root)),
-                _ => {}
-            }
-        }
     }
     for (id, path) in requests.paths() {
         let total = totals[id].lock().unwrap();

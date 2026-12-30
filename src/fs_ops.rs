@@ -95,50 +95,7 @@ fn round_up_to_block(size: u64, block_size: u64) -> u64 {
     size.div_ceil(block_size) * block_size
 }
 
-fn ntfs_find_subdir_record(
-    ntfs: &ntfs::Ntfs,
-    device: &mut fs::File,
-    start_record: u64,
-    rel_path: &Path,
-) -> Option<u64> {
-    let mut current_record = start_record;
-    if rel_path.as_os_str().is_empty() {
-        return Some(current_record);
-    }
-
-    for component in rel_path.components() {
-        let name = match component {
-            Component::Normal(name) => name.to_string_lossy().to_string(),
-            _ => continue,
-        };
-        let dir_file = ntfs.file(device, current_record).ok()?;
-        let index = dir_file.directory_index(device).ok()?;
-        let mut entries = index.entries();
-        let mut next_record: Option<u64> = None;
-
-        while let Some(entry_result) = entries.next(device) {
-            let entry = match entry_result {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let entry_name = match fsx::ntfs::best_filename(&entry) {
-                Some(n) => n,
-                None => continue,
-            };
-            if entry_name == "." || entry_name == ".." {
-                continue;
-            }
-            let child_record = entry.file_reference().file_record_number();
-            if entry_name == name {
-                next_record = Some(child_record);
-                break;
-            }
-        }
-        current_record = next_record?;
-    }
-
-    Some(current_record)
-}
+use fsx::ntfs::find_subdir_record as ntfs_find_subdir_record;
 
 fn ntfs_scan_subtree_record(
     ntfs: &ntfs::Ntfs,
@@ -150,87 +107,22 @@ fn ntfs_scan_subtree_record(
     block_size: u64,
     shared_seen: Option<&Arc<Mutex<HashSet<u64>>>>,
 ) -> (u64, u64, u64, u64) {
-    let mut local_size = 0u64;
-    let mut global_size = 0u64;
-    let mut total_dirs = 0u64;
-    let mut total_files = 0u64;
-    let mut stack = vec![top_record];
-    let mut seen_dirs = HashSet::<u64>::new();
-    let mut local_seen = shared_seen.map(|_| HashSet::<u64>::new());
-
-    while let Some(current_record) = stack.pop() {
-        if !seen_dirs.insert(current_record) {
-            continue;
+    use fsx::ntfs::{Accounting, scan_subtree};
+    let mode = if need_sizes {
+        Accounting::Allocated {
+            block_size,
+            shared: shared_seen.map(Arc::as_ref),
         }
-        let dir_file = match ntfs.file(device, current_record) {
-            Ok(file) => file,
-            Err(_) => continue,
-        };
-        if need_sizes {
-            local_size = local_size.saturating_add(block_size);
-            global_size = global_size.saturating_add(block_size);
-        }
-        let index = match dir_file.directory_index(device) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-        let mut entries = index.entries();
-        while let Some(entry_result) = entries.next(device) {
-            let entry = match entry_result {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let name = match fsx::ntfs::best_filename(&entry) {
-                Some(n) => n,
-                None => continue,
-            };
-            if name == "." || name == ".." {
-                continue;
-            }
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
-            let child_record = entry.file_reference().file_record_number();
-            let child_file = match ntfs.file(device, child_record) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let child_is_dir = child_file.is_directory();
-            let child_is_reparse = fsx::ntfs::is_reparse_point(&child_file, device);
-
-            if child_is_dir && !child_is_reparse {
-                if need_counts {
-                    total_dirs = total_dirs.saturating_add(1);
-                }
-                stack.push(child_record);
-            } else {
-                if need_counts {
-                    total_files = total_files.saturating_add(1);
-                }
-                if need_sizes {
-                    let include_local_size = local_seen
-                        .as_mut()
-                        .map(|seen| seen.insert(child_record))
-                        .unwrap_or(true);
-                    let mut include_global_size = true;
-                    if let Some(seen) = shared_seen {
-                        if let Ok(mut set) = seen.lock() {
-                            include_global_size = set.insert(child_record);
-                        }
-                    }
-                    let size = ntfs_file_allocated_size(&child_file, device, block_size);
-                    if include_local_size {
-                        local_size = local_size.saturating_add(size);
-                    }
-                    if include_global_size {
-                        global_size = global_size.saturating_add(size);
-                    }
-                }
-            }
-        }
-    }
-
-    (local_size, global_size, total_dirs, total_files)
+    } else {
+        Accounting::CountsOnly
+    };
+    let totals = scan_subtree(ntfs, device, top_record, show_hidden, mode);
+    let (dirs, files) = if need_counts {
+        (totals.dirs, totals.files)
+    } else {
+        (0, 0)
+    };
+    (totals.bytes, totals.unique_bytes, dirs, files)
 }
 
 fn ntfs_scan_threads(root: &Path) -> usize {
@@ -238,10 +130,7 @@ fn ntfs_scan_threads(root: &Path) -> usize {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            let limit = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-            fsx::storage::for_path(root).scan_threads(limit)
-        })
+        .unwrap_or_else(|| fsx::storage::Workload::Ntfs.for_path(root))
 }
 
 fn collect_recursive_stats_ntfs_mft(
