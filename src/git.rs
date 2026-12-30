@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+#[cfg(test)]
 mod output;
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn command_output_timeout(command: Command) -> std::io::Result<Output> {
-    output::capture(command, GIT_COMMAND_TIMEOUT)
+    fsx::git::capture(command, GIT_COMMAND_TIMEOUT)
 }
 
 pub(crate) fn populate_git_columns(
@@ -97,35 +98,13 @@ pub(crate) fn collect_git_statuses_with_root(
         .ok()
         .unwrap_or(Path::new(""));
 
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(&command_path)
-        .arg("-c")
-        .arg("core.quotepath=false")
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=all",
-        ]);
-    let output = command_output_timeout(command).ok()?;
-
+    let output = fsx::git::status_output(&command_path).ok()?;
     if !output.status.success() {
         return None;
     }
 
     let mut status_map: HashMap<String, (char, char)> = HashMap::new();
-    let mut records = output.stdout.split(|byte| *byte == 0);
-    while let Some(record) = records.next() {
-        if record.len() < 3 {
-            continue;
-        }
-
-        let xy = std::str::from_utf8(&record[..2]).unwrap_or("  ");
-        let path_part = &record[3..];
-
+    for (xy, path_part, _) in fsx::git::records(&output.stdout) {
         let (staged_raw, unstaged_raw) = parse_git_status_pair(xy);
 
         let status_rel = Path::new(std::ffi::OsStr::from_bytes(path_part));
@@ -150,13 +129,6 @@ pub(crate) fn collect_git_statuses_with_root(
         let current = status_map.entry(top_name).or_insert(('-', '-'));
         current.0 = pick_stronger_git_status(current.0, staged);
         current.1 = pick_stronger_git_status(current.1, unstaged);
-
-        // Porcelain v1 -z emits the old path as a second NUL record for
-        // renames/copies. It has no status prefix and must not be parsed as a
-        // separate file.
-        if matches!(staged_raw, 'R' | 'C') || matches!(unstaged_raw, 'R' | 'C') {
-            let _ = records.next();
-        }
     }
 
     Some(status_map)
