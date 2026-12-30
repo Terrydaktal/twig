@@ -77,8 +77,7 @@ The complete date field uses the shared dim terminal style.
 ### Build (release)
 
 Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
-at the exact Git revision in `Cargo.toml` and `Cargo.lock`. Building this
-repository does not require a sibling checkout or a custom Git configuration.
+at the revision pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout is required.
 
 Use a full Git clone (not a shallow clone or a source archive) and Python 3.11+
 at build time. `APP-VERSION` stores the manual history generation. The build
@@ -146,6 +145,7 @@ From `twig --help`:
 - `-v, --header` show list headers (moved to bottom with `-r`)
 - `--omit-name` hide the name column for metadata-only output
 - `--color <always|auto|never>` control ANSI color rendering
+  - Sizes blend from green through yellow (1 GiB) to dark red (500 GiB). Sizes of 500 GiB or more are bold. A nonempty `NO_COLOR` disables automatic colour.
 - `--cache-raw` write listed full paths for dirs/files to `/tmp/fzf-history-$USER/...`
 - `--which COMMAND...` resolve external executables through `PATH` and render the native command-inspection view. It reports external files only; shell aliases, functions, and builtins are outside Twig's scope.
 
@@ -385,7 +385,7 @@ Core crates:
 - libc passwd/group lookups for uid/gid resolution without a Rust users dependency
 - `jemallocator` for allocator performance
 
-Twig also consumes the sibling `fsx` crate for allocated-size metadata, lexical path normalization,
+Twig also consumes the shared `fsx` crate for allocated-size metadata, lexical path normalization,
 bounded live recursive aggregation, clean-index queries, and raw fzf path-cache output. NTFS MFT
 traversal, Twig's one-level listing fast paths, sorting, and presentation policy remain local to Twig.
 

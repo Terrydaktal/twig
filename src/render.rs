@@ -634,12 +634,13 @@ pub(crate) fn try_render_large_dir_long_fast_path(
         ));
         out.push(' ');
 
-        let size_text = format!("{:>width$}", e.logical_size_str, width = max_size);
-        out.push_str(&paint_if_enabled(
-            nu_ansi_term::Color::LightCyan.bold(),
-            &size_text,
+        append_size(
+            &mut out,
+            &e.logical_size_str,
+            e.logical_size,
+            max_size,
             ctx.color_enabled,
-        ));
+        );
         out.push(' ');
 
         out.push_str(&format!("{:<width$}", e.user_str, width = max_user));
@@ -743,6 +744,11 @@ fn append_painted_char(
 ) {
     let mut encoded = [0; 4];
     append_painted_text(output, style, value.encode_utf8(&mut encoded), enabled);
+}
+
+fn append_size(output: &mut String, text: &str, bytes: u64, width: usize, enabled: bool) {
+    let field = fsx::terminal::size_field(text, bytes, enabled);
+    write!(output, "{field:>width$}").expect("writing to String");
 }
 
 fn append_styled_field(
@@ -1246,20 +1252,18 @@ pub(crate) fn print_detailed_list(
                         permission_styles.as_ref(),
                     );
                 }
-                DetailColumn::SizeLogical => append_styled_field(
+                DetailColumn::SizeLogical => append_size(
                     &mut out,
                     &e.logical_size_str,
+                    e.logical_size,
                     max_size_logical,
-                    true,
-                    nu_ansi_term::Color::LightCyan.bold(),
                     ctx.color_enabled,
                 ),
-                DetailColumn::SizeTrue => append_styled_field(
+                DetailColumn::SizeTrue => append_size(
                     &mut out,
                     &e.true_size_str,
+                    e.final_size,
                     max_size_true,
-                    true,
-                    nu_ansi_term::Color::LightCyan.bold(),
                     ctx.color_enabled,
                 ),
                 DetailColumn::DirCount => append_styled_field(
@@ -1491,21 +1495,22 @@ fn legacy_print_detailed_list(
                     ));
                 }
                 DetailColumn::SizeLogical => {
-                    let size_text =
-                        format!("{:>width$}", e.logical_size_str, width = max_size_logical);
-                    row.push_str(&paint_if_enabled(
-                        nu_ansi_term::Color::LightCyan.bold(),
-                        &size_text,
+                    append_size(
+                        &mut row,
+                        &e.logical_size_str,
+                        e.logical_size,
+                        max_size_logical,
                         ctx.color_enabled,
-                    ));
+                    );
                 }
                 DetailColumn::SizeTrue => {
-                    let size_text = format!("{:>width$}", e.true_size_str, width = max_size_true);
-                    row.push_str(&paint_if_enabled(
-                        nu_ansi_term::Color::LightCyan.bold(),
-                        &size_text,
+                    append_size(
+                        &mut row,
+                        &e.true_size_str,
+                        e.final_size,
+                        max_size_true,
                         ctx.color_enabled,
-                    ));
+                    );
                 }
                 DetailColumn::DirCount => {
                     let count_text = format!("{:>width$}", e.dir_count_str, width = max_dir_count);
@@ -2071,6 +2076,7 @@ mod tests {
             is_dir: metadata.is_dir(),
             is_target_dir: target_metadata.as_ref().is_some_and(fs::Metadata::is_dir),
             is_hidden: display_name.starts_with('.'),
+            logical_size: 1 << 30,
             logical_size_str: "1.0G".into(),
             true_size_str: "16.0K".into(),
             dir_count_str: "2".into(),

@@ -1067,6 +1067,7 @@ pub(crate) fn create_entry_info(
         is_dir,
         is_target_dir,
         is_hidden,
+        logical_size,
         logical_size_str,
         true_size_str,
         dir_count_str,
@@ -1090,7 +1091,10 @@ pub(crate) fn create_entry_info(
     }
 }
 
-pub(crate) fn run(cli: Cli) -> io::Result<()> {
+pub(crate) fn run(mut cli: Cli) -> io::Result<()> {
+    if cli.color == OutputWhen::Auto && !fsx::terminal::auto_color(io::stdout().is_terminal()) {
+        cli.color = OutputWhen::Never;
+    }
     if cli.which {
         return run_which(cli);
     }

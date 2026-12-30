@@ -10,6 +10,7 @@ pub(crate) struct EntryInfo {
     pub(crate) is_dir: bool,
     pub(crate) is_target_dir: bool,
     pub(crate) is_hidden: bool,
+    pub(crate) logical_size: u64,
     pub(crate) logical_size_str: String,
     pub(crate) true_size_str: String,
     pub(crate) dir_count_str: String,
