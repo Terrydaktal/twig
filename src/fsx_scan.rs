@@ -1,6 +1,6 @@
 use super::*;
 
-type RecursiveStatsValues = (
+pub(super) type RecursiveStatsValues = (
     HashMap<OsString, u64>,
     HashMap<OsString, (u64, u64)>,
     Option<u64>,
@@ -50,7 +50,12 @@ fn choose_scan_threads(
         // subdirectories. This is a scheduling hint, never a descent filter:
         // a concurrently created child is still fully scanned. Unknown and
         // saturated link counts keep the usual parallel scan.
-        if matches!(filesystem, Some("ext2" | "ext3" | "ext4" | "xfs")) && links == Some(2) {
+        // The size walker allocates workers lazily and batches large flat
+        // directories, so a link count of two is not a reason to disable it.
+        if !size_listing
+            && matches!(filesystem, Some("ext2" | "ext3" | "ext4" | "xfs"))
+            && links == Some(2)
+        {
             1
         } else {
             let device = storage();
@@ -77,7 +82,8 @@ pub(crate) fn collect_recursive_root_stats_checked(
     if !need_sizes && !need_counts {
         return HashMap::new();
     }
-    let canonical: Vec<_> = paths
+    use fsx::scan::forest::{Measure, measure};
+    let canonical: HashMap<_, _> = paths
         .iter()
         .map(|path| {
             (
@@ -87,225 +93,17 @@ pub(crate) fn collect_recursive_root_stats_checked(
         })
         .collect();
     let mut stats = HashMap::new();
-    let mut live = Vec::new();
-    let ntfs_paths: HashSet<_> = canonical
-        .iter()
-        .map(|(_, path)| path)
-        .filter(|path| is_ntfs_like_filesystem(path))
-        .cloned()
-        .collect();
-    let indexed_paths: Vec<_> = canonical
-        .iter()
-        .map(|(_, path)| path)
-        .filter(|path| !ntfs_paths.contains(*path))
-        .cloned()
-        .collect();
-    let indexed =
-        collect_indexed_root_stats(&indexed_paths, need_sizes, need_counts, dedupe_hardlinks);
-    let mut seen_paths = HashSet::new();
-    for (_, path) in &canonical {
-        if !seen_paths.insert(path) {
-            continue;
-        }
-        let value = if ntfs_paths.contains(path) {
-            Some(collect_recursive_stats_checked(
-                path,
-                true,
-                dedupe_hardlinks,
-                need_sizes,
-                need_counts,
-            ))
-        } else if let Some(indexed) = &indexed {
-            indexed.get(path).map(|stats| RecursiveStats {
-                root_size: stats.root_size,
-                root_counts: stats.root_counts,
-                ..RecursiveStats::default()
-            })
-        } else {
-            collect_recursive_stats_from_index(
-                path,
-                dedupe_hardlinks,
-                need_sizes,
-                need_counts,
-                &mut None,
-            )
-            .map(|(_, _, root_size, root_counts)| RecursiveStats {
-                root_size,
-                root_counts,
-                ..RecursiveStats::default()
-            })
-        };
-        if let Some(value) = value {
-            stats.insert(path.clone(), value);
-        } else {
-            live.push(path.clone());
-        }
-    }
-    let requests = fsx::hierarchy::PathRequests::new(live);
-    #[derive(Default)]
-    struct RootTotal {
-        bytes: u64,
-        dirs: u64,
-        files: u64,
-        errors: u64,
-        overflowed: bool,
-        seen_root: bool,
-        seen: HashSet<fsx::metadata::HardlinkKey>,
-    }
-    #[derive(Default)]
-    struct RootDelta {
-        bytes: u64,
-        dirs: u64,
-        files: u64,
-        errors: u64,
-        seen_root: bool,
-        overflowed: bool,
-        hardlinks: Vec<(fsx::metadata::HardlinkKey, u64)>,
-    }
-    let totals: Vec<Mutex<RootTotal>> = (0..requests.len()).map(|_| Mutex::default()).collect();
-    let report_error = |path: &Path| {
-        let mut owner = requests.owner(path);
-        while let Some(id) = owner {
-            let mut total = totals[id].lock().unwrap();
-            total.errors = total.errors.saturating_add(1);
-            owner = requests.parent(id);
-        }
-    };
-    // Mixed roots should not force an HDD and an NVMe to use the same pool.
-    let configured = configured_scan_threads();
-    let mut pools = HashMap::new();
-    let mut devices = HashMap::new();
-    for (_, root) in requests.roots() {
-        let threads = choose_scan_threads(configured, None, None, false, || {
-            let Ok(meta) = root.metadata() else {
-                return fsx::storage::StorageKind::Unknown;
-            };
-            *devices
-                .entry(meta.dev())
-                .or_insert_with(|| fsx::storage::for_device_at(root, meta.dev()))
-        });
-        let pool = pools.entry(threads).or_insert_with(|| {
-            if threads == 1 {
-                return None;
-            }
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .ok()
-                .map(Arc::new)
-        });
-        fsx::discovery::with_pool(root.to_owned(), pool.as_deref(), |directory, pending| {
-            use fsx::scan::walk::{self, Action};
-            let Some(directory_owner) = requests.owner(directory) else {
-                return;
-            };
-            let mut deltas: HashMap<usize, RootDelta> = HashMap::new();
-            // The root is not emitted by readdir. Twig includes its own inode
-            // and counts it as a directory, just like the indexed listing.
-            if directory == root {
-                let delta = deltas.entry(directory_owner).or_default();
-                delta.seen_root = true;
-                delta.dirs = u64::from(need_counts);
-                if need_sizes {
-                    match directory.symlink_metadata() {
-                        Ok(meta) => delta.bytes = fsx::allocated_size(&meta),
-                        Err(_) => delta.errors += 1,
-                    }
-                }
-            }
-            let mut visit = |child: &walk::Entry<'_>| {
-                let metadata = if need_sizes {
-                    match child.metadata() {
-                        Ok((meta, _)) => Some(meta),
-                        Err(_) => {
-                            report_error(&child.path());
-                            return Ok(Action::Skip);
-                        }
-                    }
-                } else {
-                    None
-                };
-                let is_dir = metadata
-                    .as_ref()
-                    .map_or(child.kind, |meta| meta.kind)
-                    .is_dir();
-                let owner = if is_dir {
-                    let path = child.path();
-                    let owner = requests.owner(&path).unwrap_or(directory_owner);
-                    if requests.path(owner) == path {
-                        deltas.entry(owner).or_default().seen_root = true;
-                    }
-                    pending.push(path);
-                    owner
-                } else {
-                    directory_owner
-                };
-                let delta = deltas.entry(owner).or_default();
-                let bytes = metadata
-                    .as_ref()
-                    .map_or(0, |metadata| metadata.allocated_size);
-                let key = metadata
-                    .as_ref()
-                    .filter(|metadata| {
-                        dedupe_hardlinks
-                            && metadata.kind != fsx::metadata::EntryKind::Directory
-                            && metadata.is_hardlink_candidate()
-                    })
-                    .and_then(fsx::metadata::MetadataSnapshot::hardlink_key);
-                if let Some(key) = key {
-                    delta.hardlinks.push((key, bytes));
-                } else {
-                    delta.overflowed |= fsx::overflow::checked_add_u64(&mut delta.bytes, bytes);
-                }
-                if need_counts {
-                    let counter = if is_dir {
-                        &mut delta.dirs
-                    } else {
-                        &mut delta.files
-                    };
-                    delta.overflowed |= fsx::overflow::checked_add_u64(counter, 1);
-                }
-                Ok(Action::Visit)
-            };
-            let result = if need_sizes {
-                walk::read_for_metadata(directory, &mut visit)
-            } else {
-                walk::read(directory, None, &mut visit)
-            };
-            if result.is_err() {
-                report_error(directory);
-            }
-            for (entry_owner, delta) in deltas {
-                let mut owner = Some(entry_owner);
-                while let Some(id) = owner {
-                    let mut total = totals[id].lock().unwrap();
-                    total.seen_root |= id == entry_owner && delta.seen_root;
-                    total.overflowed |= delta.overflowed;
-                    let overflow = fsx::overflow::checked_add_u64(&mut total.bytes, delta.bytes);
-                    total.overflowed |= overflow;
-                    let overflow = fsx::overflow::checked_add_u64(&mut total.dirs, delta.dirs);
-                    total.overflowed |= overflow;
-                    let overflow = fsx::overflow::checked_add_u64(&mut total.files, delta.files);
-                    total.overflowed |= overflow;
-                    total.errors = total.errors.saturating_add(delta.errors);
-                    for &(key, bytes) in &delta.hardlinks {
-                        if total.seen.insert(key) {
-                            let overflow = fsx::overflow::checked_add_u64(&mut total.bytes, bytes);
-                            total.overflowed |= overflow;
-                        }
-                    }
-                    owner = requests.parent(id);
-                }
-            }
-        });
-    }
-    for (id, path) in requests.paths() {
-        let total = totals[id].lock().unwrap();
-        // A requested child can still be readable directly when its parent
-        // cannot be enumerated. Don't lose that child merely due to batching.
-        if !total.seen_root {
+    let mut candidates = Vec::new();
+    let unique = fsx::hierarchy::PathRequests::new(canonical.values().cloned());
+    let mounts = fsx::mount::MountTable::cached();
+    for (_, path) in unique.paths() {
+        if mounts
+            .as_ref()
+            .and_then(|table| table.containing(path))
+            .is_some_and(|m| m.info.is_ntfs())
+        {
             stats.insert(
-                path.to_path_buf(),
+                path.to_owned(),
                 collect_recursive_stats_checked(
                     path,
                     true,
@@ -314,19 +112,53 @@ pub(crate) fn collect_recursive_root_stats_checked(
                     need_counts,
                 ),
             );
-            continue;
+        } else {
+            candidates.push(path.to_owned());
         }
+    }
+    if let Some(indexed) =
+        collect_indexed_root_stats(&candidates, need_sizes, need_counts, dedupe_hardlinks)
+    {
+        stats.extend(indexed);
+    }
+    let requests = fsx::hierarchy::PathRequests::new(
+        candidates.into_iter().filter(|p| !stats.contains_key(p)),
+    );
+    let configured = configured_scan_threads();
+    let mut devices = HashMap::new();
+    let totals = measure(
+        &requests,
+        Measure::Listing {
+            sizes: need_sizes,
+            counts: need_counts,
+            deduplicate: dedupe_hardlinks,
+        },
+        |root| {
+            choose_scan_threads(configured, None, None, false, || {
+                let Ok(meta) = root.metadata() else {
+                    return fsx::storage::StorageKind::Unknown;
+                };
+                *devices
+                    .entry(meta.dev())
+                    .or_insert_with(|| fsx::storage::for_device_at(root, meta.dev()))
+            })
+        },
+        |_, _| true,
+    );
+    for (id, path) in requests.paths() {
+        let measured = &totals[id];
+        let total = &measured.total;
         if total.overflowed {
             eprintln!(
                 "twig: warning: one or more filesystem aggregates overflowed u64 and were saturated"
             );
         }
         stats.insert(
-            path.to_path_buf(),
+            path.to_owned(),
             RecursiveStats {
-                root_size: need_sizes.then_some(total.bytes),
+                root_size: need_sizes.then_some(total.allocated_size),
                 root_counts: need_counts.then_some((total.dirs, total.files)),
-                scan_errors: total.errors,
+                scan_errors: measured.errors,
                 ..RecursiveStats::default()
             },
         );
@@ -355,7 +187,7 @@ fn collect_indexed_root_stats(
     need_counts: bool,
     dedupe_hardlinks: bool,
 ) -> Option<HashMap<PathBuf, RecursiveStats>> {
-    fsx::index::query_recursive_roots(paths, dedupe_hardlinks, need_sizes).map(|stats| {
+    fsx::index::query_prepared_roots(paths, dedupe_hardlinks, need_sizes).map(|stats| {
         stats
             .into_iter()
             .map(|(path, stats)| {
@@ -429,10 +261,12 @@ fn collect_recursive_listing_inner(
         return RecursiveStats::default();
     }
     let canonical_base = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
-    let filesystem = detect_filesystem_type(&canonical_base);
-    let ntfs_like = filesystem
-        .as_deref()
-        .is_some_and(|value| NTFS_FS_TYPES.contains(&value));
+    let mounts = fsx::mount::MountTable::cached();
+    let mount = mounts
+        .as_ref()
+        .and_then(|table| table.containing(&canonical_base));
+    let filesystem = mount.map(|m| m.info.filesystem.as_str());
+    let ntfs_like = mount.is_some_and(|m| m.info.is_ntfs());
     let owned_metadata = prepared_metadata
         .is_none()
         .then(|| fs::symlink_metadata(&canonical_base).ok())
@@ -454,14 +288,17 @@ fn collect_recursive_listing_inner(
         stats.top_entries = top_entries;
         return stats;
     }
-    if ntfs_like {
-        return RecursiveStats::complete(collect_recursive_stats_legacy(
-            &canonical_base,
-            show_hidden,
-            dedupe_hardlinks,
-            need_sizes,
-            need_counts,
-        ));
+    if ntfs_like && need_counts && !need_sizes {
+        let stats = ntfs_counts(&canonical_base, show_hidden);
+        if std::env::var_os("TWIG_NTFS_DEBUG").is_some() {
+            match &stats {
+                Ok(_) => eprintln!("twig: NTFS MFT counts enabled"),
+                Err(err) => eprintln!("twig: NTFS MFT counts unavailable: {err}"),
+            }
+        }
+        if let Ok(stats) = stats {
+            return stats;
+        }
     }
 
     let request = fsx::scan::ScanRequest {
@@ -481,8 +318,12 @@ fn collect_recursive_listing_inner(
         symlinks: fsx::scan::SymlinkMode::DoNotFollow,
         show_hidden,
         threads: choose_scan_threads(
-            configured_scan_threads(),
-            filesystem.as_deref(),
+            if ntfs_like {
+                Some(ntfs_scan_threads(&canonical_base))
+            } else {
+                configured_scan_threads()
+            },
+            filesystem,
             metadata
                 .filter(|meta| meta.is_dir())
                 .map(fs::Metadata::nlink),
@@ -555,8 +396,12 @@ mod tests {
         );
         for filesystem in ["ext2", "ext3", "ext4", "xfs"] {
             assert_eq!(
-                choose_scan_threads(None, Some(filesystem), Some(2), true, || panic!()),
+                choose_scan_threads(None, Some(filesystem), Some(2), false, || panic!()),
                 1
+            );
+            assert_eq!(
+                choose_scan_threads(None, Some(filesystem), Some(2), true, || Unknown),
+                choose_scan_threads(None, None, None, true, || Unknown)
             );
             assert_eq!(
                 choose_scan_threads(Some(7), Some(filesystem), Some(2), true, || panic!()),

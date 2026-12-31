@@ -29,10 +29,10 @@ fn main() {
         fsx::build_info::print_json(info);
         return;
     }
-    if let Err(error) = app::run(cli) {
-        if error.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("twig: {error}");
-            std::process::exit(1);
-        }
+    if let Err(error) = app::run(cli)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("twig: {error}");
+        std::process::exit(1);
     }
 }

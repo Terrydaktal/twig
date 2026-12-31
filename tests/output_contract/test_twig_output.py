@@ -39,6 +39,37 @@ class TwigOutputContractTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.fixture.close()
 
+    def test_raw_directory_name_and_link_targets_use_their_real_totals(self) -> None:
+        root = self.fixture.mkdir("targets")
+        child = root / os.fsdecode(b"raw\xff")
+        child.mkdir()
+        file = child / "data"
+        file.write_bytes(os.urandom(65536))
+        for name in ("first", "second"):
+            (root / name).symlink_to(child)
+        result = run_tool("twig", ["-SLyc", root])
+        self.assertEqual(result.returncode, 0, result.plain)
+        rows = output_lines(result)
+        self.assertEqual(len(rows), 3, result.plain)
+        size = (file.stat().st_blocks + child.stat().st_blocks) / 2
+        for line in rows:
+            self.assertEqual(line.split()[:3], [f"{size:.1f}K", "1", "1"], result.plain)
+
+    def test_unreadable_target_is_not_success(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root may read the fixture")
+        root = self.fixture.mkdir("links")
+        denied = self.fixture.mkdir("denied")
+        for name in ("first", "second"):
+            (root / name).symlink_to(denied)
+        denied.chmod(0)
+        try:
+            result = run_tool("twig", ["-aSLyc", root])
+            self.assertNotEqual(result.returncode, 0, result.plain)
+            self.assertIn("1 unreadable entry", result.stderr)
+        finally:
+            denied.chmod(0o700)
+
     def test_overlapping_multi_paths_match_independent_root_totals(self) -> None:
         nested = self.fixture.src / "target" / "nested"
         nested.mkdir(parents=True)

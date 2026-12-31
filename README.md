@@ -11,7 +11,7 @@ filesystem scanner remains available and simply skips the index fast path.
 1. Eligible plain and long listings use dedicated `std::fs::read_dir` fast paths. When piping or when there are >1000 entries in the listing, `--color=auto` and `--hyperlink=auto` do not apply colour or hyperlinks.
    - Benchmarking with hyperlinks and colours disabled on all `twig` is **2–3× faster** than `/bin/ls` (with `twig -la` same speed as `/bin/ls -la`) and **8–12× faster** than `eza` (with `twig -la` **1.5× faster** than `eza -la`).
    - With hyperlinks and colour forced on both, `twig` is **4× faster** than `eza` with hyperlinks and colour (with `twig -la` **2.2× faster** than `eza -la`).
-2. On NTFS-like mounts, recursive stats (`-S`, `-c`, `--sort dircount|filecount`) attempt an MFT-based fast path first, then automatically fall back to regular filesystem scanning when unavailable.
+2. On NTFS-like mounts, count-only scans can read the MFT. Recursive sizes use the driver's actual allocated blocks.
 3. `--cache-raw` writes full directory/file path lists to `/tmp/fzf-history-$USER/universal-last-{dirs,files}-<fish_pid>`, allowing quick access to listed files with a fuzzy picker.
 4. `-c`, `--counts` – recursive directory/file count columns. Supports `--sort dircount` and `--sort filecount`.
 5. `eza` `--git-repos` and `--git` are combined into a smart `--git` flag that shows either or both columns when relevant
@@ -40,10 +40,13 @@ The complete date field uses the shared dim terminal style.
 │   ├── main.rs         # process entry point and module wiring
 │   ├── app.rs          # listing orchestration, sorting, entry construction and cache coordination
 │   ├── cli.rs          # Clap options, flag-order semantics and resolved display context
-│   ├── fs_ops.rs       # metadata, recursive size/count collection and NTFS/MFT paths
+│   ├── app/            # entry construction and executable lookup
+│   ├── fs_ops.rs       # path helpers and NTFS/index result adapters
+│   ├── fsx_scan.rs     # batched, indexed and live scan routing
 │   ├── git.rs          # Git status, repository markers, remote state and fetch operations
 │   ├── model.rs        # shared entry and filesystem data structures
-│   └── render.rs       # fast paths, detailed/grid output, styling and hyperlinks
+│   ├── render.rs       # list/grid output
+│   └── render/         # fast paths, field styling, names and hyperlinks
 └── target/       # local build artifacts (ignored in git)
 ```
 
@@ -57,7 +60,7 @@ The complete date field uses the shared dim terminal style.
 - `src/cli.rs`
   - Defines Clap flags and preserves flag-order behavior for column order and
     implicit sorting.
-- `src/fs_ops.rs`
+- `src/fs_ops.rs` and `src/fsx_scan.rs`
   - Reads metadata, computes recursive sizes/counts, and selects the NTFS MFT
     path or filesystem walker.
 - `src/git.rs`
@@ -65,7 +68,7 @@ The complete date field uses the shared dim terminal style.
     behavior.
 - `src/model.rs`
   - Contains shared entry and mount data structures passed between modules.
-- `src/render.rs`
+- `src/render.rs` and `src/render/`
   - Owns the large-directory fast paths, list/grid rendering, LS_COLORS,
     hyperlinks, symlink targets, permissions, sizes, and raw path caches.
 - `.cargo/config.toml`
@@ -173,8 +176,10 @@ For each invocation, `twig` runs roughly this pipeline:
      a combined count. This counts
      observed scan failures: an unreadable directory counts as one failure,
      with an unknown number of unvisited descendants.
-   - on NTFS-like mounts, attempts MFT scan first and falls back automatically
-3. Scan one directory level for displayed entries (`std::fs::read_dir`).
+   - for multiple operands, batch eligible indexed requests and walk overlapping
+  live roots together so each subtree needs only one scan
+- on NTFS-like mounts, use the MFT only for counts and fall back if the records are incomplete
+3. Reuse top-level metadata from that pass, or read one directory level if needed.
 4. Build per-entry metadata struct:
    - file type
    - symlink target/broken state
@@ -192,16 +197,16 @@ For each invocation, `twig` runs roughly this pipeline:
 9. Render all rows into one buffered `String`.
 10. Single `stdout.lock().write_all(...)` write.
 
-## NTFS Fast Path (`-S`, `-c`, `--sort dircount|filecount`)
+## NTFS counts (`-c`, `--sort dircount|filecount`)
 
 When the listing path is on `ntfs`, `ntfs3`, or `fuseblk`:
 
-1. `twig` tries an MFT-based recursive scan via the underlying block device.
+1. For counts alone, `twig` tries an MFT-based recursive scan with one reusable seek cursor per worker. `-S` always uses the mounted filesystem's allocation figures rather than estimating blocks from logical length.
 2. If that is unavailable (for example permission/device access), `twig` falls back to normal filesystem recursion.
 
 Environment controls:
 
-- `TWIG_SCAN_THREADS=<n>`: overrides live recursive scan workers. Defaults to 1 on rotational disks, up to 8 on other SSDs and up to 16 on NVMe or unknown storage. Linux and Android single-directory `-S` listings on NVMe can use up to 32 workers. Flat directories on supported filesystems can use a serial walk. Fresh indexed results need no live walk.
+- `TWIG_SCAN_THREADS=<n>`: overrides live recursive scan workers. Defaults to 1 on rotational disks, up to 8 on other SSDs and up to 16 on NVMe or unknown storage. Linux and Android single-directory `-S` listings on NVMe can use up to 24 workers. Flat directories on supported filesystems can use a serial walk. Fresh indexed results need no live walk.
 - `TWIG_NTFS_THREADS=<n>`: overrides NTFS recursive scan workers (1 on rotational disks, otherwise up to 4).
 - `TWIG_NTFS_DEBUG=1`: prints whether MFT fast path was enabled or unavailable.
 
@@ -227,6 +232,12 @@ Environment controls:
 ### Hardlink Deduplication (`-S` mode)
 
 By default, `-S` deduplicates hardlinks by `(dev, ino)` while aggregating descendants.
+
+An indexed listing validates known external hardlinks. The inotify daemon
+uses a bounded number of extra file watches to detect newly created ones.
+A link created outside the watched tree to an unguarded file can therefore
+hide changes until reconciliation. Use `FSX_INDEX_DB=/dev/null/unused twig -laS`
+for a live comparison.
 
 A clean fsxd index uses the same semantics: one identity is counted globally
 for the listed root and once independently within each immediate child. This
@@ -377,17 +388,15 @@ target/release/twig --cache-raw ~/Dev
 
 Core crates:
 - `clap` for CLI parsing
-- `jwalk` for fast traversal
-- `rayon` for parallel recursive stats
-- `ntfs` for MFT-based NTFS recursive scanning
+- `fsx` for bounded scans, NTFS counts, hardlink accounting and optional index queries
+- `rayon` for parallel Git operations
 - `lscolors` + `nu-ansi-term` for styling
 - `chrono` for timestamp formatting
 - libc passwd/group lookups for uid/gid resolution without a Rust users dependency
 - `jemallocator` for allocator performance
 
 Twig also consumes the shared `fsx` crate for allocated-size metadata, lexical path normalization,
-bounded live recursive aggregation, clean-index queries, and raw fzf path-cache output. NTFS MFT
-traversal, Twig's one-level listing fast paths, sorting, and presentation policy remain local to Twig.
+bounded live recursive aggregation, clean-index queries, and raw fzf path-cache output. Twig chooses the listing policy and owns sorting, executable lookup and presentation. `fsx` validates the mounted volume and MFT records.
 
 ## Notes and Limits
 

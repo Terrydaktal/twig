@@ -40,46 +40,62 @@ pub(crate) fn populate_git_columns(
             collect_git_statuses_with_root(&status_path, repo_root.as_deref()).unwrap_or_default();
         for entry in entries.iter_mut() {
             let status = status_map
-                .get(&entry.display_name)
+                .get(entry.actual_path.file_name().unwrap_or_default())
                 .copied()
                 .unwrap_or(('-', '-'));
             entry.git_status = Some(status);
         }
     }
 
-    let mut show_repo_status = false;
-    let mut show_remote_status = false;
-    let mut repo_marker_cache: HashMap<PathBuf, (Option<char>, Option<char>)> = HashMap::new();
-    for entry in entries.iter_mut() {
-        let is_dirish = if entry.is_symlink {
-            entry.is_target_dir
-        } else {
-            entry.is_dir
-        };
-        if !is_dirish {
-            continue;
-        }
-        let (repo_status, remote_status) = repo_marker_cache
-            .entry(entry.actual_path.clone())
-            .or_insert_with(|| git_repo_root_markers(&entry.actual_path))
-            .to_owned();
-        if repo_status.is_some() {
-            show_repo_status = true;
-        }
-        entry.repo_status = repo_status;
-        if remote_status.is_some() {
-            show_remote_status = true;
-        }
-        entry.repo_remote_status = remote_status;
-    }
+    let (repos, remote) = populate_repo_markers(entries);
+    (show_git_status, repos, remote)
+}
 
-    (show_git_status, show_repo_status, show_remote_status)
+pub(crate) type StatusMap = HashMap<std::ffi::OsString, fsx::git::Symbols>;
+
+pub(crate) fn populate_repo_markers(entries: &mut [EntryInfo]) -> (bool, bool) {
+    use rayon::prelude::*;
+    let mut roots: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if (entry.is_dir || entry.is_target_dir) && entry.actual_path.join(".git").exists() {
+            let path = fs::canonicalize(&entry.actual_path)
+                .unwrap_or_else(|_| to_full_path(&entry.actual_path));
+            roots.entry(path).or_default().push(idx);
+        }
+    }
+    let workers = roots
+        .len()
+        .min(4)
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    let marker = |(path, indices): (PathBuf, Vec<usize>)| (indices, git_repo_root_markers(&path));
+    let results: Vec<_> = match (workers > 1)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .ok()
+        })
+        .flatten()
+    {
+        Some(pool) => pool.install(|| roots.into_par_iter().map(marker).collect()),
+        None => roots.into_iter().map(marker).collect(),
+    };
+    let (mut show_repos, mut show_remote) = (false, false);
+    for (indices, (repo, remote)) in results {
+        show_repos |= repo.is_some();
+        show_remote |= remote.is_some();
+        for i in indices {
+            entries[i].repo_status = repo;
+            entries[i].repo_remote_status = remote;
+        }
+    }
+    (show_repos, show_remote)
 }
 
 pub(crate) fn collect_git_statuses_with_root(
     listing_path: &Path,
     repo_root: Option<&Path>,
-) -> Option<HashMap<String, (char, char)>> {
+) -> Option<StatusMap> {
     let listing_abs = fs::canonicalize(listing_path).unwrap_or_else(|_| to_full_path(listing_path));
     let command_path = if fs::symlink_metadata(&listing_abs)
         .map(|metadata| metadata.is_dir())
@@ -94,7 +110,7 @@ pub(crate) fn collect_git_statuses_with_root(
     };
     let repo_root = repo_root?;
     let rel_prefix = command_path
-        .strip_prefix(&repo_root)
+        .strip_prefix(repo_root)
         .ok()
         .unwrap_or(Path::new(""));
 
@@ -103,11 +119,8 @@ pub(crate) fn collect_git_statuses_with_root(
         return None;
     }
 
-    let mut status_map: HashMap<String, (char, char)> = HashMap::new();
-    for (xy, path_part, _) in fsx::git::records(&output.stdout) {
-        let (staged_raw, unstaged_raw) = parse_git_status_pair(xy);
-
-        let status_rel = Path::new(std::ffi::OsStr::from_bytes(path_part));
+    let mut status_map = StatusMap::new();
+    for (symbols, status_rel) in fsx::git::paths(&output.stdout) {
         let relevant = if rel_prefix.as_os_str().is_empty() {
             status_rel
         } else {
@@ -123,12 +136,9 @@ pub(crate) fn collect_git_statuses_with_root(
         let Some(top_component) = relevant.components().next() else {
             continue;
         };
-        let top_name = top_component.as_os_str().to_string_lossy().into_owned();
-        let staged = git_status_symbol(staged_raw);
-        let unstaged = git_status_symbol(unstaged_raw);
+        let top_name = top_component.as_os_str().to_owned();
         let current = status_map.entry(top_name).or_insert(('-', '-'));
-        current.0 = pick_stronger_git_status(current.0, staged);
-        current.1 = pick_stronger_git_status(current.1, unstaged);
+        *current = fsx::git::merge_symbols(*current, symbols);
     }
 
     Some(status_map)
@@ -154,11 +164,8 @@ pub(crate) fn git_repo_root(path: &Path) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if root.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(root))
+    let raw = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (!raw.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
 }
 
 fn collect_git_repo_roots_in_directory(path: &Path) -> Vec<PathBuf> {
@@ -225,19 +232,18 @@ pub(crate) fn git_fetch_repos_for_listing_path(path: &Path) {
     }
 }
 
-pub(crate) fn git_repo_root_markers(path: &Path) -> (Option<char>, Option<char>) {
-    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| to_full_path(path));
-    if !abs_path.join(".git").exists() {
-        return (None, None);
-    }
-
+fn git_repo_root_markers(path: &Path) -> (Option<char>, Option<char>) {
     let mut command = Command::new("git");
-    command.arg("-C").arg(&abs_path).args([
-        "status",
-        "--porcelain=2",
-        "--branch",
-        "--untracked-files=normal",
-    ]);
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "status",
+            "--porcelain=2",
+            "--branch",
+            "--untracked-files=normal",
+        ]);
     let Ok(output) = command_output_timeout(command) else {
         return (Some('~'), Some('?'));
     };
@@ -293,43 +299,6 @@ pub(crate) fn git_repo_root_markers(path: &Path) -> (Option<char>, Option<char>)
     (Some(repo_status), Some(remote_status))
 }
 
-fn git_status_symbol(raw: char) -> char {
-    fsx::git::display_status_symbol(raw)
-}
-
-fn parse_git_status_pair(xy: &str) -> (char, char) {
-    match xy {
-        // Any unmerged state should read as conflicted in both columns.
-        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => ('U', 'U'),
-        _ => {
-            let pair = fsx::git::parse_status_pair(xy);
-            (pair.staged, pair.worktree)
-        }
-    }
-}
-
-fn git_status_rank(symbol: char) -> u8 {
-    match symbol {
-        'U' => 8,
-        'D' => 7,
-        'R' => 6,
-        'T' => 5,
-        'M' => 4,
-        'A' | 'N' => 3,
-        'I' => 2,
-        '-' => 1,
-        _ => 0,
-    }
-}
-
-fn pick_stronger_git_status(current: char, next: char) -> char {
-    if git_status_rank(next) >= git_status_rank(current) {
-        next
-    } else {
-        current
-    }
-}
-
 pub(crate) fn git_symbol_style(symbol: char) -> nu_ansi_term::Style {
     match symbol {
         'N' | 'A' => nu_ansi_term::Color::Green.normal(),
@@ -361,15 +330,13 @@ pub(crate) fn git_remote_status_style(symbol: char) -> nu_ansi_term::Style {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn maps_git_status_pairs_to_display_symbols() {
-        assert_eq!(parse_git_status_pair("MM"), ('M', 'M'));
-        assert_eq!(parse_git_status_pair("??"), (' ', '?'));
-        assert_eq!(parse_git_status_pair("UU"), ('U', 'U'));
-        assert_eq!(parse_git_status_pair("R "), ('R', ' '));
-        assert_eq!(git_status_symbol('?'), 'N');
-        assert_eq!(git_status_symbol(' '), '-');
+        use fsx::git::symbols;
+        assert_eq!(symbols("MM"), ('M', 'M'));
+        assert_eq!(symbols("??"), ('-', 'N'));
+        assert_eq!(symbols("UU"), ('U', 'U'));
+        assert_eq!(symbols("AA"), ('U', 'U'));
+        assert_eq!(symbols("R "), ('R', '-'));
     }
 }
